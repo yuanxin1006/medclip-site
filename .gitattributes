@@ -1,0 +1,4 @@
+# Preserve the exact bytes covered by shipped resource integrity manifests.
+public/medclip-asr-runtime/** -text
+public/medclip-asr-notices/** -text
+public/medclip-export/** -text

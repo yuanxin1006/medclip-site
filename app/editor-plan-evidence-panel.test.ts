@@ -32,6 +32,38 @@ test("empty panel stays read-only and explains that structured evidence is not a
   assert.match(renderToStaticMarkup(PlanEvidencePanel({ evidence: null })), /尚无可展示的结构化剪辑证据/);
 });
 
+test("frame observations only inform reviews with a matching asset and an independently supported source range", () => {
+  const selected = fixture.entries[0];
+  const evidence: PlanEvidence = { ...fixture, entries: [{ ...selected, matching: {
+    ...selected.matching!, supportingSourceRanges: [{
+      segmentId: "segment-1", sourceStartMs: 100, sourceEndMs: 300, confidence: 0.8, usability: 0.8, matchedConcepts: [],
+    }],
+  } }] };
+  const frameVisionEvidence = { assetId: "doctor-shot", sourceUrl: "blob:fixture", observations: [
+    { frameId: "visible-frame", sourceSampleTimeMs: 200, description: "可见蓝色色块", uncertainty: "只能确认这张画面" },
+    { frameId: "outside-frame", sourceSampleTimeMs: 300, description: "区间外观察", uncertainty: "画面不清晰" },
+  ] };
+  const before = structuredClone(evidence);
+  const html = renderToStaticMarkup(PlanEvidencePanel({ evidence, frameVisionEvidence }));
+  assert.match(html, /候选证据.*200 ms.*可见蓝色色块/);
+  assert.match(html, /不确定性：只能确认这张画面/);
+  assert.doesNotMatch(html, /当前没有可关联的独立审核素材范围/);
+  assert.doesNotMatch(html, /区间外观察/);
+  assert.doesNotMatch(renderToStaticMarkup(PlanEvidencePanel({
+    evidence, frameVisionEvidence: { ...frameVisionEvidence, assetId: "other-asset" },
+  })), /可见蓝色色块/);
+  assert.match(renderToStaticMarkup(PlanEvidencePanel({ evidence: null, frameVisionEvidence })),
+    /已收到豆包取样观察。当前没有可关联的独立审核素材范围/);
+  assert.match(renderToStaticMarkup(PlanEvidencePanel({ evidence: fixture, frameVisionEvidence })),
+    /未根据这些观察生成剪辑建议/);
+  assert.doesNotMatch(renderToStaticMarkup(PlanEvidencePanel({ evidence, frameVisionEvidence, review: {
+    schemaVersion: 1, proposalId: "proposal-fixture", lifecycle: "READY_TO_EXECUTE",
+    entries: [{ proposalEntryId: selected.proposalEntryId, intervalId: selected.intervalId, status: "MODIFIED",
+      selectedAssetId: "replacement-asset" }],
+  } })), /可见蓝色色块/);
+  assert.deepEqual(evidence, before);
+});
+
 test("pending proposal renders current versus proposed without execution claims or controls", () => {
   const pending: PlanEvidence = {
     schemaVersion: 2,

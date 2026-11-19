@@ -101,7 +101,7 @@ test("worker-local CLIP policy fails closed before pipeline or fetch", async (co
   }
 });
 
-test("CLIP gate remains isolated while Whisper uses only its pinned asset host", () => {
+test("CLIP gate remains isolated from the local Whisper asset setup", () => {
   const workerSource = readFileSync(new URL("./transcription.worker.ts", import.meta.url), "utf8");
   const transcriberStart = workerSource.indexOf("function getTranscriber");
   const classifierStart = workerSource.indexOf("function getClassifier");
@@ -110,12 +110,8 @@ test("CLIP gate remains isolated while Whisper uses only its pinned asset host",
   assert.match(transcriberSource, /"automatic-speech-recognition"/);
   assert.match(transcriberSource, /dtype:\s*"q8"/);
   assert.match(transcriberSource, /device:\s*"wasm"/);
-  assert.match(transcriberSource, /env\.remoteHost = assetBase\.href/);
-  assert.match(transcriberSource, /env\.remotePathTemplate = "medclip-asr\/\{model\}\/\{revision\}\/"/);
-  assert.match(transcriberSource, /revision,/);
-  assert.match(transcriberSource, /env\.allowRemoteModels = true/);
-  assert.doesNotMatch(transcriberSource, /local_files_only:\s*true/);
-  assert.doesNotMatch(transcriberSource, /remoteHost\s*=\s*["']https:\/\/huggingface\.co/);
+  assert.match(transcriberSource, /local_files_only:\s*true/);
+  assert.match(transcriberSource, /env\.allowRemoteModels = false/);
   assert.doesNotMatch(workerSource.slice(classifierStart), /env\.allowRemoteModels|env\.allowLocalModels|env\.localModelPath/);
 });
 

@@ -36,7 +36,7 @@ export const NARRATIVE_ACTION_COMPILER_LIMITS = Object.freeze({
   maxIdLength: 512,
 });
 
-export type NarrativeCompileMode = "INITIAL_PLAN";
+export type NarrativeCompileMode = "INITIAL_PLAN" | "CONFIRMED_VISUAL_SPLIT" | "SEMANTIC_REORDER" | "SEMANTIC_ASSEMBLY";
 
 export type SeedTimelineSlot = Readonly<{
   order: number;
@@ -90,7 +90,7 @@ export type IntervalActionLink = Readonly<{
   selectedAssetId?: string;
   targetClipId?: string;
   actionIndex?: number;
-  actionType?: "MATCH_ASSET_TO_SEGMENT";
+  actionType?: "MATCH_ASSET_TO_SEGMENT" | "SPLIT_CLIP" | "REORDER_CLIP" | "INSERT_VIDEO_CLIP" | "SET_PRIMARY_SONG" | "SET_CLIP_PLAYBACK_SPEED";
   supportingSegmentIds: readonly string[];
   matchingEvidenceReference?: string;
   narrativeReasonCodes: readonly string[];
@@ -98,7 +98,7 @@ export type IntervalActionLink = Readonly<{
 
 export type CompiledNarrativeActionPlan = Readonly<{
   schemaVersion: typeof NARRATIVE_ACTION_COMPILER_SCHEMA_VERSION;
-  mode: "INITIAL_PLAN";
+  mode: NarrativeCompileMode;
   status: "VALIDATED" | "NOT_COMPILABLE";
   sourceNarrativeReference: string;
   canonicalPlan: EditorAIEditingPlan;

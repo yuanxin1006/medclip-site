@@ -205,7 +205,6 @@
 .scope :global(.flow-relink p) { font-size:var(--mc-caption); line-height:1.6; margin:8px 0; }
 .scope :global(.flow-relink label) { display:grid; gap:8px; padding:10px 0; overflow-wrap:anywhere; }
 .scope :global(.flow-relink input) { width:100%; min-width:0; }
-.scope :global(.flow-relink video), .scope :global(.flow-relink img) { display:block; max-width:100%; max-height:240px; margin-bottom:8px; }
 .scope :global(.flow-ai-tabs) { display:flex; flex-wrap:wrap; gap:8px; border-bottom:var(--mc-hairline) solid var(--mc-border); padding-bottom:12px; }
 .scope :global(.flow-ai-tabs button) { border:var(--mc-hairline) solid var(--mc-border); border-radius:var(--mc-radius-sm); padding:9px 14px; min-height:40px; }
 .scope :global(.flow-ai-tabs button[aria-selected="true"]) { background:var(--lime-3); border-color:var(--lime-8); color:var(--lime-12); }
@@ -270,33 +269,69 @@
 .scope :global(.preview-11 .preview-stage){aspect-ratio:1;}
 @media(max-width:720px){.scope :global(.editor-canvas.editor-ratio-916){width:min(202.5px,100%);max-height:none;}}
 
-/* V2.4: center the preparation flow while leaving the active editing workbench full width. */
-.scope :global(.editor-studio:not(.editor-active) > .hero) {
- box-sizing:border-box; width:min(1280px,calc(100% - 48px)); max-width:1280px; margin-inline:auto;
- padding-top:12px; padding-bottom:8px;
-}
-.scope :global(.editor-studio:not(.editor-active) > .editor-flow-nav) {
- box-sizing:border-box; width:min(1360px,calc(100% - 48px)); max-width:1360px; margin-inline:auto;
- gap:8px; padding-block:6px;
-}
-.scope :global(.editor-studio:not(.editor-active) .editor-flow-nav button) {
- min-height:68px; padding:10px; gap:8px;
-}
-.scope :global(.editor-studio:not(.editor-active) > .workspace) {
- box-sizing:border-box; width:min(1280px,calc(100% - 48px)); max-width:1280px; margin-inline:auto;
-}
-.scope :global(.editor-studio:not(.editor-active) > .editor-flow-workspace) { margin-top:10px; }
-.scope :global(.editor-studio:not(.editor-active) .flow-stage-heading) { margin-bottom:12px; }
-@media(max-width:600px) {
- .scope :global(.editor-studio:not(.editor-active) > .hero),
- .scope :global(.editor-studio:not(.editor-active) > .editor-flow-nav),
- .scope :global(.editor-studio:not(.editor-active) > .workspace) { width:calc(100% - 24px); }
- .scope :global(.editor-studio:not(.editor-active) .editor-flow-nav button) { padding:8px; gap:6px; }
- .scope :global(.editor-studio:not(.editor-active) .flow-stage-heading) { margin-bottom:10px; }
-}
+.scope :global(.vision-understanding-content), .scope :global(.vision-frame-panel) { display:flex; flex-direction:column; align-items:flex-start; gap:12px; min-width:0; }
+.scope :global(.vision-understanding-content) { padding-top:12px; }
+.scope :global(.vision-frame-panel p) { margin:0; line-height:1.5; }
+.scope :global(.vision-frame-panel button) { width:auto; max-width:100%; }
 
-.scope :global(.output-canvas-settings){display:grid;gap:10px;border:1px solid var(--mc-border);border-radius:12px;padding:16px;background:var(--mc-surface);min-width:0;}
-.scope :global(.output-canvas-settings label){display:grid;gap:6px;font-size:13px;}
-.scope :global(.output-canvas-settings select),.scope :global(.output-canvas-settings input){box-sizing:border-box;width:100%;min-width:0;padding:8px;border:1px solid var(--mc-control-border);border-radius:8px;background:var(--mc-surface);color:var(--mc-text);}
-.scope :global(.output-custom-size){display:grid;grid-template-columns:1fr 1fr;gap:8px;}.scope :global(.output-custom-size button){grid-column:1/-1;min-height:36px;}.scope :global(.output-canvas-settings small){font-size:12px;line-height:1.5;overflow-wrap:anywhere;}
-.scope :global(.output-custom-size button){border:1px solid var(--mc-control-border);border-radius:8px;background:var(--lime-3);color:var(--mc-text);padding:8px 12px;font:inherit;cursor:pointer;}.scope :global(.output-custom-size button:disabled){opacity:.6;cursor:default;}
+.scope :global(.vision-search-frames) { display:flex; flex-wrap:wrap; gap:12px; padding-top:8px; }
+.scope :global(.vision-search-frames figure) { margin:0; max-width:100%; }
+.scope :global(.vision-search-frames img) { display:block; max-width:100%; height:auto; }
+
+.scope :global(.vision-match-image) { display:block; max-width:100%; height:auto; margin-block:6px; border-radius:var(--mc-radius-sm); }
+
+.scope :global(.subtitle-match-workspace) { display:grid; gap:12px; min-width:0; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel) { max-width:100%; overflow-wrap:anywhere; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel details),
+.scope :global(.subtitle-match-workspace .vision-frame-panel fieldset),
+.scope :global(.subtitle-match-workspace .vision-frame-panel select),
+.scope :global(.subtitle-match-workspace .vision-frame-panel textarea),
+.scope :global(.subtitle-match-workspace .vision-frame-panel video),
+.scope :global(.subtitle-match-workspace .vision-frame-panel img) { min-width:0; max-width:100%; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel h3) { margin:0; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel legend) { max-width:100%; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel label) { display:block; line-height:1.5; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel label textarea) { display:block; width:100%; margin-top:4px; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel label + label),
+.scope :global(.subtitle-match-workspace .vision-frame-panel label + fieldset) { margin-top:6px; }
+.scope :global(.subtitle-match-workspace .vision-frame-panel audio) { max-width:100%; }
+.scope :global(.subtitle-recognition-options),
+.scope :global(.subtitle-recognition-playback:not([hidden])),
+.scope :global(.subtitle-transcript-review) {
+  margin-block: 12px;
+  min-width: 0;
+}
+.scope :global(.subtitle-recognition-options),
+.scope :global(.subtitle-audio-controls) {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+  row-gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+.scope :global(.subtitle-audio-preview) {
+  padding: 12px;
+  border: var(--mc-hairline) solid var(--mc-border);
+  border-radius: var(--mc-radius-md);
+  overflow-wrap: anywhere;
+}
+.scope :global(.subtitle-audio-preview > p),
+.scope :global(.subtitle-match-status p) { margin: 0 0 8px; }
+.scope :global(.subtitle-recognition-options select),
+.scope :global(.subtitle-audio-controls input),
+.scope :global(.subtitle-transcript-review input) { max-width: 100%; }
+.scope :global(.subtitle-transcript-review label) { display: block; }
+.scope :global(.subtitle-transcript-review textarea) {
+  display: block;
+  width: 100%;
+  margin-block: 6px 10px;
+}
+.scope :global(.subtitle-transcript-review li > div) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.scope :global(.subtitle-transcript-review input[type="number"]) { width: 7em; }
+.scope :global(.subtitle-match-status .flow-link) { padding-inline: 0; }

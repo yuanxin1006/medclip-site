@@ -12,8 +12,6 @@ import type {
   MusicStorageBucket,
   MusicTrack,
   Profile,
-  SignedMediaBatchResult,
-  SignedMusicAsset,
   UpdateMusicTrackInput,
   UploadedMusicAsset,
 } from "./types";
@@ -107,14 +105,12 @@ async function uploadAsset(
   return { bucket, path: data.path };
 }
 
-export async function getPublishedTracks(): Promise<MusicTrack[]> {
-  const { data, error } = await getSupabaseBrowserClient()
-    .from("music_tracks")
-    .select("*")
-    .eq("published", true)
-    .order("created_at", { ascending: false });
-  if (error) throwDataError("读取已发布音乐", error);
-  return (data ?? []) as MusicTrack[];
+export type FeaturedGeneratedTrack = Pick<MusicTrack, "id" | "title" | "artist_name" | "cover_path" | "audio_path" | "duration_seconds">;
+
+export async function getFeaturedGeneratedTracks(): Promise<FeaturedGeneratedTrack[]> {
+  const { data, error } = await getSupabaseBrowserClient().rpc("medclip_own_generated_music");
+  if (error) throwDataError("读取我的 AI 歌曲", error);
+  return (data ?? []) as FeaturedGeneratedTrack[];
 }
 
 export async function getOwnTracks(): Promise<MusicTrack[]> {
@@ -176,23 +172,6 @@ export async function updateTrack(id: string, changes: UpdateMusicTrackInput): P
     .single();
   if (error) throwDataError("更新音乐作品", error);
   return data as MusicTrack;
-}
-
-export async function publishTrack(id: string): Promise<MusicTrack> {
-  const trackId = assertTrackId(id);
-  const user = await requireCurrentUser();
-  const { data: track, error } = await getSupabaseBrowserClient()
-    .from("music_tracks")
-    .select("*")
-    .eq("id", trackId)
-    .eq("user_id", user.id)
-    .single();
-  if (error) throwDataError("读取待发布作品", error);
-  const current = track as MusicTrack;
-  if (!current.title.trim() || !current.audio_path || !current.duration_seconds || current.duration_seconds <= 0) {
-    throw new MusicDataError("发布前必须填写歌曲名称、上传有效音频并成功读取时长。");
-  }
-  return updateTrack(trackId, { published: true });
 }
 
 export async function deleteTrack(id: string): Promise<DeleteTrackResult> {
@@ -265,55 +244,6 @@ export async function removeTrackAsset(
   if (error) throwDataError("清理被替换的媒体文件", error);
 }
 
-export async function createSignedMediaUrl(
-  bucket: MusicStorageBucket,
-  path: string,
-  expiresInSeconds = 3600,
-): Promise<SignedMusicAsset> {
-  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 60 || expiresInSeconds > 86400) {
-    throw new MusicDataError("Signed URL 有效期必须为 60 到 86400 秒之间的整数。");
-  }
-  const canonicalPath = assertCanonicalMediaPath(bucket, path);
-  const { data, error } = await getSupabaseBrowserClient().storage
-    .from(bucket)
-    .createSignedUrl(canonicalPath, expiresInSeconds);
-  if (error) throwDataError("创建媒体读取链接", error);
-  return { bucket, path: canonicalPath, signedUrl: data.signedUrl, expiresInSeconds };
-}
-
-export async function createSignedMediaUrls(
-  bucket: MusicStorageBucket,
-  paths: string[],
-  expiresInSeconds = 3600,
-): Promise<SignedMediaBatchResult> {
-  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 60 || expiresInSeconds > 86400) {
-    throw new MusicDataError("Signed URL 有效期必须为 60 到 86400 秒之间的整数。");
-  }
-  const canonicalPaths = [...new Set(paths.map((path) => assertCanonicalMediaPath(bucket, path)))];
-  if (canonicalPaths.length === 0) return { urls: {}, errors: {} };
-  const { data, error } = await getSupabaseBrowserClient().storage
-    .from(bucket)
-    .createSignedUrls(canonicalPaths, expiresInSeconds);
-  if (error) throwDataError("批量创建媒体读取链接", error);
-  const urls: Record<string, string> = {};
-  const errors: Record<string, string> = {};
-  for (const [index, item] of (data ?? []).entries()) {
-    const path = item.path ?? canonicalPaths[index];
-    if (!path) continue;
-    if (item.signedUrl) urls[path] = item.signedUrl;
-    else errors[path] = item.error ?? "无法创建签名链接";
-  }
-  return { urls, errors };
-}
-
-export function getTrackAudioSignedUrl(
-  track: Pick<MusicTrack, "audio_path">,
-  expiresInSeconds = 3600,
-): Promise<SignedMusicAsset> {
-  if (!track.audio_path) throw new MusicDataError("该作品还没有音频文件。");
-  return createSignedMediaUrl("music-audio", track.audio_path, expiresInSeconds);
-}
-
 export async function downloadOwnTrackAudio(
   trackId: string,
 ): Promise<{ blob: Blob; title: string; format: "mp3" | "wav" }> {
@@ -337,16 +267,8 @@ export async function downloadOwnTrackAudio(
   const safePath = assertOwnedMediaPath("music-audio", track.audio_path, user.id, safeTrackId);
   const { data: audio, error: downloadError } = await supabase.storage
     .from("music-audio")
-    .download(safePath);
+    .download(safePath, {}, { cache: "no-store" });
   if (downloadError) throwDataError("下载音频", downloadError);
   if (!audio || audio.size <= 0) throw new MusicDataError("下载的音频文件为空。");
   return { blob: audio, title: track.title, format: track.audio_path.toLowerCase().endsWith(".wav") ? "wav" : "mp3" };
-}
-
-export function getTrackCoverSignedUrl(
-  track: Pick<MusicTrack, "cover_path">,
-  expiresInSeconds = 3600,
-): Promise<SignedMusicAsset> {
-  if (!track.cover_path) throw new MusicDataError("该作品还没有封面文件。");
-  return createSignedMediaUrl("music-covers", track.cover_path, expiresInSeconds);
 }

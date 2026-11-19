@@ -9,3 +9,5 @@
 .medclip-app .auth-page .auth-success-mark { background:var(--mc-success-bg); color:var(--mc-success); }
 .medclip-app .auth-page .auth-confirmation p:not(.platform-kicker) { color:var(--mc-muted); font-size:var(--mc-body); }
 @media(max-width:600px) { .medclip-app .auth-page .auth-card { padding:24px; } }
+.auth-brand { display:flex; flex-direction:column; gap:4px; margin-bottom:16px; color:var(--mc-muted); }
+.auth-brand strong { color:var(--mc-text); font-size:1.2rem; }

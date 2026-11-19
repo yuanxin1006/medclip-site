@@ -1,7 +1,8 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { SavedCredential } from "../_shared/ai-credentials/service.ts";
 import { resolveSupabaseRuntimeKeys } from "../_shared/ai-credentials/runtime-keys.ts";
-import { getTaskBudget, MAX_AI_TASK_REQUEST_BYTES } from "../_shared/ai-tasks/budget.ts";
+import { getTaskBudget } from "../_shared/ai-tasks/budget.ts";
+import { executeFrameVisionTask, isFrameVisionTask, readAITaskRequestBody } from "../_shared/ai-tasks/frame-vision.ts";
 import type { BYOKDatabase } from "../_shared/ai-tasks/database.ts";
 import { SafeTaskError, safeTaskErrorResponse } from "../_shared/ai-tasks/errors.ts";
 import {
@@ -144,28 +145,13 @@ function createMusicOperationRepository(serviceClient: SupabaseClient<BYOKDataba
   return createPostgresMusicOperationRepository(rpcClient);
 }
 
-async function readRequest(req: Request): Promise<unknown> {
-  const contentLength = Number(req.headers.get("Content-Length") ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_AI_TASK_REQUEST_BYTES) {
-    throw new SafeTaskError("INVALID_INPUT", "AI 任务请求内容过大。", 413);
-  }
-  const text = await req.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_AI_TASK_REQUEST_BYTES) {
-    throw new SafeTaskError("INVALID_INPUT", "AI 任务请求内容过大。", 413);
-  }
-  try {
-    return JSON.parse(text || "{}");
-  } catch {
-    throw new SafeTaskError("INVALID_INPUT", "AI 任务请求不是有效 JSON。", 400);
-  }
-}
-
 Deno.serve(async (req: Request) => {
   const requestStartedAtMs = performance.now();
   const requestId = crypto.randomUUID();
   let origin: string | null = null;
   let internalLiveValidation = false;
   let internalTextFixture = false;
+  let frameVisionRequest = false;
   let textDiagnosticContext: TextTaskDiagnosticContext | null = null;
   try {
     origin = requestOrigin(req);
@@ -175,7 +161,47 @@ Deno.serve(async (req: Request) => {
     const supabaseURL = requiredEnvironment("SUPABASE_URL");
     const { publishableKey, secretKey } = resolveSupabaseRuntimeKeys((name) => Deno.env.get(name));
     const { userId, userClient } = await authenticatedTaskContext(req, supabaseURL, publishableKey);
-    const rawRequest = await readRequest(req);
+    const rawRequest = await readAITaskRequestBody(req);
+    if (isFrameVisionTask(rawRequest)) {
+      frameVisionRequest = true;
+      const credentialClient = createClient<BYOKDatabase>(supabaseURL, secretKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+        db: { retry: false },
+      });
+      const source = Deno.env.get("MEDCLIP_FRAME_OBSERVATION_SOURCE");
+      const body = await executeFrameVisionTask(userId, rawRequest, {
+        approvedUserId: Deno.env.get("MEDCLIP_FRAME_VISION_APPROVED_USER_ID"),
+        approvedRequestId: Deno.env.get("MEDCLIP_FRAME_VISION_APPROVED_REQUEST_ID"),
+        approvedResourceId: Deno.env.get("MEDCLIP_FRAME_VISION_APPROVED_RESOURCE_ID") || undefined,
+        repository: createCredentialRepository(credentialClient),
+        getEncryptionKey: () => requiredEnvironment("MEDCLIP_CREDENTIAL_ENCRYPTION_KEY"),
+        signal: req.signal,
+        recording: source === "LIVE_UPSTREAM" || source === "MOCK_FIXTURE" ? {
+          source,
+          checkBinding: source === "MOCK_FIXTURE" ? async (target_request_id, target_binding) => {
+            const { data, error } = await credentialClient.rpc("medclip_check_local_frame_preflight", {
+              target_user_id: userId, target_request_id, target_binding, store_binding: false,
+            }).abortSignal(AbortSignal.timeout(5_000));
+            if (error) throw new SafeTaskError("INTERNAL_ERROR", "暂时无法确认取样绑定。", 503);
+            return data === true;
+          } : undefined,
+          async save(record) {
+            const { data, error } = await credentialClient.rpc("medclip_record_frame_observations", {
+              target_user_id: userId, target_record: record,
+            }).abortSignal(AbortSignal.timeout(5_000));
+            if (error || data !== true) throw new Error("Observation record not saved");
+          },
+        } : undefined,
+        reserveCall: async (target_user_id, target_request_id) => {
+          const { data, error } = await credentialClient.rpc("medclip_reserve_frame_vision_call", {
+            target_user_id, target_request_id,
+          });
+          if (error) throw new SafeTaskError("INTERNAL_ERROR", "视觉调用限额暂时无法确认。", 503);
+          return data === true;
+        },
+      });
+      return jsonResponse(body, 200, origin, requestId);
+    }
     const musicProductRelease = resolveMusicProductRelease(
       userId,
       (name) => Deno.env.get(name),
@@ -322,6 +348,10 @@ Deno.serve(async (req: Request) => {
     const safe = safeTaskErrorResponse(error, {
       includeTrustedInternalDiagnostics: internalLiveValidation,
     });
+    if (frameVisionRequest) {
+      // A failed response cannot establish whether a dispatched Provider processed or billed the request.
+      delete safe.body.generationOccurred;
+    }
     const body = internalTextFixture && operatorDiagnostic
       ? {
         ...safe.body,

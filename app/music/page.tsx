@@ -3,6 +3,7 @@
 import visual from "./music.module.css";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../../components/auth/AuthProvider";
 import MusicPlayer from "../../components/music/MusicPlayer";
@@ -10,15 +11,13 @@ import TrackCover from "../../components/music/TrackCover";
 import TrackFormModal from "../../components/music/TrackFormModal";
 import WorksPlatform from "../../components/works/WorksPlatform";
 import {
-  createSignedMediaUrls,
   deleteTrack,
   downloadOwnTrackAudio,
   getOwnTracks,
   getProfilesByIds,
-  getPublishedTracks,
-  getTrackAudioSignedUrl,
 } from "../../lib/music/tracks";
 import { musicDownloadExtension, sanitizeMusicDownloadFilename } from "../../lib/music/download";
+import { usePrivateMedia } from "../../components/works/usePrivateMedia";
 import type { MusicTrack, MusicTrackWithAuthor, Profile } from "../../lib/music/types";
 
 function messageFrom(error: unknown): string {
@@ -45,7 +44,6 @@ function authorName(track: MusicTrackWithAuthor): string {
 }
 
 type TrackRowProps = {
-  coverUrl?: string;
   mine?: boolean;
   onDownload?: () => void;
   onDelete?: () => void;
@@ -56,10 +54,11 @@ type TrackRowProps = {
   track: MusicTrackWithAuthor;
 };
 
-function TrackRow({ coverUrl, mine = false, onDownload, onDelete, onEdit, downloadDisabled = false, onSelect, selected, track }: TrackRowProps) {
+function TrackRow({ mine = false, onDownload, onDelete, onEdit, downloadDisabled = false, onSelect, selected, track }: TrackRowProps) {
   const downloadFormat = downloadFormatLabel(track);
+  const { url: coverUrl } = usePrivateMedia("music-covers", track.cover_path);
   return (
-    <article className={`music-song-card ${selected ? "is-selected" : ""}`}>
+    <article id={mine ? undefined : "track-" + track.id} className={`music-song-card ${selected ? "is-selected" : ""}`}>
       <button className="music-song-select" onClick={onSelect} type="button">
         <TrackCover title={track.title} url={coverUrl} />
         <span className="music-song-copy">
@@ -67,7 +66,7 @@ function TrackRow({ coverUrl, mine = false, onDownload, onDelete, onEdit, downlo
           <span>{authorName(track)}</span>
           <span className="music-tags">
             {track.genre && <i>{track.genre}</i>}
-            {mine && <i>{track.published ? "已发布" : track.audio_path ? "可发布" : "草稿"}</i>}
+            {mine && <i>{track.audio_path ? "仅自己可见" : "草稿"}</i>}
           </span>
         </span>
         <span className="music-song-duration">{formatDuration(track.duration_seconds)}</span>
@@ -89,66 +88,34 @@ function TrackRow({ coverUrl, mine = false, onDownload, onDelete, onEdit, downlo
 }
 
 export default function MusicPage() {
+  const { user, loading } = useAuth();
+  if (loading) return <main className="platform-page"><p role="status">正在检查登录…</p></main>;
+  if (!user) return <main className="platform-page"><h1>我的作品</h1><p>登录后查看自己的作品。</p><Link href="/auth">登录 / 注册</Link></main>;
+  return <OwnMusicPage key={user.id} />;
+}
+
+function OwnMusicPage() {
   const router = useRouter();
   const { user, displayName, loading: authLoading } = useAuth();
   const requestVersion = useRef(0);
-  const [publishedTracks, setPublishedTracks] = useState<MusicTrackWithAuthor[]>([]);
   const [ownTracks, setOwnTracks] = useState<MusicTrackWithAuthor[]>([]);
-  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [warning, setWarning] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [editingTrack, setEditingTrack] = useState<MusicTrack | null | undefined>(undefined);
   const [deletingTrackId, setDeletingTrackId] = useState<string | null>(null);
   const [downloadingTrackId, setDownloadingTrackId] = useState<string | null>(null);
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [audioLoading, setAudioLoading] = useState(false);
-  const [audioError, setAudioError] = useState<string | null>(null);
-  const [audioRetry, setAudioRetry] = useState(0);
 
   const loadTracks = useCallback(async () => {
     const version = ++requestVersion.current;
     setLoading(true);
     setError(null);
-    setWarning(null);
     try {
-      const [published, mine] = await Promise.all([
-        getPublishedTracks(),
-        user ? getOwnTracks() : Promise.resolve([]),
-      ]);
-      const uniqueTracks = [...new Map([...published, ...mine].map((track) => [track.id, track])).values()];
-      let profiles: Record<string, Profile> = {};
-      let nextWarning: string | null = null;
-      try {
-        profiles = await getProfilesByIds(uniqueTracks.map((track) => track.user_id));
-      } catch {
-        nextWarning = "部分创作者资料暂时无法读取，已使用 Unknown artist 代替。";
-      }
-
-      const withAuthors = (tracks: MusicTrack[]): MusicTrackWithAuthor[] =>
-        tracks.map((track) => ({ ...track, author: authorFor(track, profiles) }));
-
-      let nextCoverUrls: Record<string, string> = {};
-      const coverPaths = uniqueTracks.flatMap((track) => track.cover_path ? [track.cover_path] : []);
-      if (coverPaths.length > 0) {
-        try {
-          const signed = await createSignedMediaUrls("music-covers", coverPaths);
-          nextCoverUrls = signed.urls;
-          if (Object.keys(signed.errors).length > 0) {
-            nextWarning = "部分歌曲封面暂时无法加载，已显示默认封面。";
-          }
-        } catch {
-          nextWarning = "歌曲封面暂时无法加载，已显示默认封面。";
-        }
-      }
-
-      if (version !== requestVersion.current) return;
-      setPublishedTracks(withAuthors(published));
-      setOwnTracks(withAuthors(mine));
-      setCoverUrls(nextCoverUrls);
-      setWarning(nextWarning);
+      if (!user) return;
+      const mine = await getOwnTracks();
+      const profiles = await getProfilesByIds([user.id]).catch(() => ({}));
+      if (version === requestVersion.current) setOwnTracks(mine.map((track) => ({ ...track, author: authorFor(track, profiles) })));
     } catch (loadError) {
       if (version === requestVersion.current) setError(messageFrom(loadError));
     } finally {
@@ -164,38 +131,10 @@ export default function MusicPage() {
     };
   }, [authLoading, loadTracks]);
 
-  const availableTracks = useMemo(
-    () => [...new Map([...publishedTracks, ...ownTracks].map((track) => [track.id, track])).values()],
-    [ownTracks, publishedTracks],
-  );
-  const selectedTrack = availableTracks.find((track) => track.id === selectedTrackId) ?? publishedTracks[0] ?? ownTracks[0] ?? null;
-
-  useEffect(() => {
-    if (selectedTrack && selectedTrack.id !== selectedTrackId) setSelectedTrackId(selectedTrack.id);
-    if (!selectedTrack && selectedTrackId) setSelectedTrackId(null);
-  }, [selectedTrack, selectedTrackId]);
-
-  useEffect(() => {
-    let active = true;
-    setAudioUrl(null);
-    setAudioError(null);
-    if (!selectedTrack?.audio_path) {
-      setAudioLoading(false);
-      return () => { active = false; };
-    }
-    setAudioLoading(true);
-    void getTrackAudioSignedUrl(selectedTrack)
-      .then((asset) => {
-        if (active) setAudioUrl(asset.signedUrl);
-      })
-      .catch((signError) => {
-        if (active) setAudioError(messageFrom(signError));
-      })
-      .finally(() => {
-        if (active) setAudioLoading(false);
-      });
-    return () => { active = false; };
-  }, [audioRetry, selectedTrack?.audio_path, selectedTrack?.id]);
+  const tracksForUser = useMemo(() => ownTracks.filter((track) => track.user_id === user?.id), [ownTracks, user?.id]);
+  const selectedTrack = tracksForUser.find((track) => track.id === selectedTrackId) ?? tracksForUser[0] ?? null;
+  const audio = usePrivateMedia("music-audio", selectedTrack?.audio_path);
+  const { url: selectedCover } = usePrivateMedia("music-covers", selectedTrack?.cover_path);
 
   const openUpload = () => {
     setNotice(null);
@@ -267,14 +206,11 @@ export default function MusicPage() {
     }
   };
 
-  const drafts = ownTracks.filter((track) => !track.published);
-  const myPublished = ownTracks.filter((track) => track.published);
-
   return (
     <main className={`platform-page music-page ${visual.page}`}>
       <section className="platform-page-heading">
         <div>
-          <h1>作品广场</h1>
+          <h1>我的作品</h1>
         </div>
         <button className="platform-secondary-button" onClick={openUpload} type="button">上传音乐音轨</button>
       </section>
@@ -282,85 +218,55 @@ export default function MusicPage() {
       <WorksPlatform />
 
       {error && <div className="music-page-message is-error" role="alert">{error}<button onClick={() => void loadTracks()} type="button">重试</button></div>}
-      {warning && <div className="music-page-message is-warning" role="status">{warning}</div>}
       {notice && <div className="music-page-message is-success" role="status">{notice}</div>}
 
-      <div className={visual.library}>
-        <section className="music-track-library-heading"><h2>音乐音轨库</h2></section>
-        <div className="music-layout">
-          <section className="music-catalog">
-            <div className="music-catalog-title"><h2>公开音轨</h2></div>
-            {loading && <div className="music-empty-state">正在读取音乐作品…</div>}
-            {!loading && !error && publishedTracks.length === 0 && (
-              <div className="music-empty-state"><strong>还没有公开作品</strong></div>
-            )}
-            {!loading && publishedTracks.map((track) => (
-              <TrackRow
-                coverUrl={track.cover_path ? coverUrls[track.cover_path] : undefined}
-                key={track.id}
-                onSelect={() => setSelectedTrackId(track.id)}
-                selected={selectedTrack?.id === track.id}
-                track={track}
-              />
-            ))}
-          </section>
+      <section className="music-track-library-heading"><h2>我的音轨</h2></section>
+      <div className="music-layout">
+        <section className="music-catalog">
+          {loading && <div className="music-empty-state">正在读取我的音轨…</div>}
+          {!loading && !error && !tracksForUser.length && <div className="music-empty-state"><strong>还没有保存的歌曲</strong></div>}
+          {tracksForUser.map((track) => <TrackRow key={track.id} mine downloadDisabled={downloadingTrackId === track.id}
+            onDelete={() => void removeTrack(track)} onDownload={() => void downloadTrack(track)} onEdit={() => setEditingTrack(track)}
+            onSelect={() => setSelectedTrackId(track.id)} selected={selectedTrack?.id === track.id} track={track} />)}
+          {deletingTrackId && <p role="status">正在删除音轨和文件…</p>}
+        </section>
 
-          <aside className="music-now-playing">
-            <p className="platform-kicker">正在播放</p>
-            {selectedTrack ? (
-              <>
-                <TrackCover className="music-cover-large" title={selectedTrack.title} url={selectedTrack.cover_path ? coverUrls[selectedTrack.cover_path] : undefined} />
-                <h2>{selectedTrack.title}</h2>
-                <p>{authorName(selectedTrack)}</p>
-                {selectedTrack.artist_name !== authorName(selectedTrack) && <small className="music-credit">作品署名：{selectedTrack.artist_name}</small>}
-                <div className="music-tags">{selectedTrack.genre && <i>{selectedTrack.genre}</i>}</div>
-                {selectedTrack.description && <p className="music-track-description">{selectedTrack.description}</p>}
-                <MusicPlayer
-                  artist={authorName(selectedTrack)}
-                  durationSeconds={selectedTrack.duration_seconds ?? 0}
-                  error={audioError || (!selectedTrack.audio_path ? "这份草稿还没有音频。" : null)}
-                  loading={audioLoading}
-                  onRetry={selectedTrack.audio_path ? () => setAudioRetry((value) => value + 1) : undefined}
-                  src={audioUrl}
-                  title={selectedTrack.title}
-                />
-                {user && selectedTrack.user_id.toLowerCase() === user.id.toLowerCase() && selectedTrack.audio_path && (
-                  <button
-                    className="platform-secondary-button music-download-button"
-                    disabled={downloadingTrackId === selectedTrack.id}
-                    onClick={() => void downloadTrack(selectedTrack)}
-                    type="button"
-                  >
-                    {downloadingTrackId === selectedTrack.id ? `正在准备 ${downloadFormatLabel(selectedTrack)}…` : `下载 ${downloadFormatLabel(selectedTrack)}`}
-                  </button>
-                )}
-              </>
-            ) : (
-              <div className="music-empty-state"><strong>还未选择音乐</strong><span>从音轨库选择一首试听。</span></div>
-            )}
-          </aside>
-        </div>
+        <aside className="music-now-playing">
+          <p className="platform-kicker">正在播放</p>
+          {selectedTrack ? (
+            <>
+              <TrackCover className="music-cover-large" title={selectedTrack.title} url={selectedCover} />
+              <h2>{selectedTrack.title}</h2>
+              <p>{authorName(selectedTrack)}</p>
+              {selectedTrack.artist_name !== authorName(selectedTrack) && <small className="music-credit">作品署名：{selectedTrack.artist_name}</small>}
+              <div className="music-tags">{selectedTrack.genre && <i>{selectedTrack.genre}</i>}</div>
+              {selectedTrack.description && <p className="music-track-description">{selectedTrack.description}</p>}
+              <MusicPlayer
+                artist={authorName(selectedTrack)}
+                durationSeconds={selectedTrack.duration_seconds ?? 0}
+                error={audio.failed ? "无法读取私有歌曲。" : !selectedTrack.audio_path ? "这份草稿还没有音频。" : null}
+                loading={audio.loading}
+                src={audio.url ?? null}
+                title={selectedTrack.title}
+              />
+              {user && selectedTrack.user_id.toLowerCase() === user.id.toLowerCase() && selectedTrack.audio_path && (
+                <button
+                  className="platform-secondary-button music-download-button"
+                  disabled={downloadingTrackId === selectedTrack.id}
+                  onClick={() => void downloadTrack(selectedTrack)}
+                  type="button"
+                >
+                  {downloadingTrackId === selectedTrack.id ? `正在准备 ${downloadFormatLabel(selectedTrack)}…` : `下载 ${downloadFormatLabel(selectedTrack)}`}
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="music-empty-state"><strong>还未选择音乐</strong><span>从自己的音轨中选择一首试听。</span></div>
+          )}
+        </aside>
       </div>
 
-      <section className="music-my-works">
-        <div className="music-catalog-title"><h2>我的音轨</h2></div>
-        {!user && !authLoading && <div className="music-empty-state"><strong>登录后管理作品</strong><span>草稿只对你本人可见。</span><button onClick={() => router.push("/auth")} type="button">前往登录</button></div>}
-        {user && loading && <div className="music-empty-state">正在读取我的作品…</div>}
-        {user && !loading && ownTracks.length === 0 && <div className="music-empty-state"><strong>你还没有作品</strong><span>通过“上传音乐音轨”创建草稿。</span></div>}
-        {user && !loading && ownTracks.length > 0 && (
-          <div className="music-work-columns">
-            <div><h3>草稿 <span>{drafts.length}</span></h3>{drafts.length === 0 && <p className="music-inline-empty">没有草稿</p>}{drafts.map((track) => (
-              <TrackRow coverUrl={track.cover_path ? coverUrls[track.cover_path] : undefined} downloadDisabled={downloadingTrackId === track.id} key={track.id} mine onDelete={() => void removeTrack(track)} onDownload={() => void downloadTrack(track)} onEdit={() => setEditingTrack(track)} onSelect={() => setSelectedTrackId(track.id)} selected={selectedTrack?.id === track.id} track={track} />
-            ))}</div>
-            <div><h3>已发布 <span>{myPublished.length}</span></h3>{myPublished.length === 0 && <p className="music-inline-empty">还没有已发布作品</p>}{myPublished.map((track) => (
-              <TrackRow coverUrl={track.cover_path ? coverUrls[track.cover_path] : undefined} downloadDisabled={downloadingTrackId === track.id} key={track.id} mine onDelete={() => void removeTrack(track)} onDownload={() => void downloadTrack(track)} onEdit={() => setEditingTrack(track)} onSelect={() => setSelectedTrackId(track.id)} selected={selectedTrack?.id === track.id} track={track} />
-            ))}</div>
-          </div>
-        )}
-        {deletingTrackId && <p className="music-delete-progress" role="status">正在按安全顺序删除媒体和作品记录…</p>}
-      </section>
-
-      {editingTrack !== undefined && user && (
+      {editingTrack !== undefined && user && (!editingTrack || editingTrack.user_id === user.id) && (
         <TrackFormModal
           defaultArtist={displayName}
           initialTrack={editingTrack}

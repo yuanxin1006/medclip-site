@@ -1,3 +1,7 @@
+import { audioSelectionForSong, sameSongSelection, type SongSourceRange } from "./editor-song-range.ts";
+import { MAX_SONG_SPEED } from "./editor-song-speed.ts";
+import { ASSEMBLY_ACTIONS, LYRIC_TIMELINE_CLIP_LIMIT, applyTimelineAssembly, type AssemblyBindings } from "./editor-timeline-assembly.ts";
+import { assertSongReorderTiming, previewSemanticReorder, type SongBinding } from "./editor-semantic-reorder.ts";
 import {
   AIEditingPlanValidationError,
   applyAIEditingPlan,
@@ -11,7 +15,7 @@ import {
   type CompiledNarrativeActionPlan,
   type IntervalActionLink,
 } from "./editor-narrative-action-compiler.ts";
-import { cloneProject, type EditorProject, type TimelineClip } from "./editor-core.ts";
+import { cloneProject, splitTimelineClip, type EditorProject, type TimelineClip } from "./editor-core.ts";
 import { parseConstraintSet, type ConstraintSetV1 } from "./editor-constraints.ts";
 import {
   ConstraintEnforcementBlockedError,
@@ -47,6 +51,8 @@ export type CompiledPlanExecutionInput = Readonly<{
     constraintSet: ConstraintSetV1;
   }>;
   rejectedOperationTuples?: readonly string[];
+  songTiming?: Pick<SongBinding, "durationMs" | "timing" | "digest" | "range" | "partial" | "playbackRate">;
+  timelineAssembly?: AssemblyBindings;
 }>;
 
 export type CompiledActionExecutionStatus =
@@ -166,7 +172,7 @@ const INPUT_KEYS = [
   "expectedProjectUpdatedAt",
   "executionUpdatedAt",
 ] as const;
-const OPTIONAL_INPUT_KEYS = ["constraintContext", "rejectedOperationTuples"] as const;
+const OPTIONAL_INPUT_KEYS = ["constraintContext", "rejectedOperationTuples", "songTiming", "timelineAssembly"] as const;
 
 const COMPILED_PLAN_KEYS = [
   "schemaVersion",
@@ -254,6 +260,22 @@ function validateProjectShape(value: unknown): asserts value is EditorProject {
   }
 }
 
+function parseSongSourceRange(value: unknown, durationMs: number): SongSourceRange | undefined {
+  if (value === undefined) return undefined;
+  if (!plainRecord(value)) inputFail("Invalid song source range.");
+  exactKeys(value, ["sourceDurationMs", "sourceInMs", "sourceOutMs"], "song source range");
+  const { sourceDurationMs, sourceInMs, sourceOutMs } = value as SongSourceRange;
+  const range = Object.freeze({ sourceDurationMs, sourceInMs, sourceOutMs });
+  audioSelectionForSong(durationMs, range);
+  return range;
+}
+
+function parseSongRate(value: unknown, allowed: boolean) {
+  if (value === undefined) return undefined;
+  if (!allowed || typeof value !== "number" || !Number.isFinite(value) || value <= 1 || value > MAX_SONG_SPEED) inputFail("Invalid approved song playback rate.");
+  return value;
+}
+
 export function parseCompiledPlanExecutionInput(value: unknown): CompiledPlanExecutionInput {
   if (!plainRecord(value)) inputFail("Execution input must be an object.");
   exactKeys(value, INPUT_KEYS, "Execution input", OPTIONAL_INPUT_KEYS);
@@ -284,6 +306,80 @@ export function parseCompiledPlanExecutionInput(value: unknown): CompiledPlanExe
     if (!Array.isArray(value.rejectedOperationTuples)) inputFail("rejectedOperationTuples must be an array.");
     rejectedOperationTuples = Object.freeze(value.rejectedOperationTuples.map((item, index) => safeIdentity(item, `rejectedOperationTuples[${index}]`)));
   }
+  const isAssembly = value.compiledPlan.mode === "SEMANTIC_ASSEMBLY";
+  let timelineAssembly: AssemblyBindings | undefined;
+  if (isAssembly || value.timelineAssembly !== undefined) {
+    const assembly = value.timelineAssembly;
+    if (!isAssembly || !plainRecord(assembly) || constraintContext) inputFail("Invalid local assembly context.");
+    exactKeys(assembly, ["videos"], "timelineAssembly", ["song", "coverage", "approvedReuseAssetIds", "speedTargetIds"]);
+    if (assembly.coverage !== undefined && assembly.coverage !== true) inputFail("Invalid coverage assembly flag.");
+    if (!Array.isArray(assembly.videos) || assembly.videos.length < 1 || assembly.videos.length > 10) {
+      inputFail("timelineAssembly.videos must contain 1–10 assets.");
+    }
+    const videos = assembly.videos.map((asset) => {
+      if (!plainRecord(asset)) inputFail("Invalid assembly video.");
+      exactKeys(asset, ["id", "name", "kind", "durationMs"], "assembly video");
+      const id = safeIdentity(asset.id, "assembly video ID");
+      const { name, kind, durationMs } = asset;
+      if (typeof name !== "string" || !name.trim() || name.length > 260 || kind !== "视频"
+        || typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > 15_000) {
+        inputFail("Invalid assembly video properties.");
+      }
+      return Object.freeze({ id, name, kind, durationMs });
+    });
+    if (new Set(videos.map(({ id }) => id)).size !== videos.length) inputFail("Duplicate assembly assets.");
+    let approvedReuseAssetIds: readonly string[] | undefined;
+    if (assembly.approvedReuseAssetIds !== undefined) {
+      if (!assembly.coverage || !Array.isArray(assembly.approvedReuseAssetIds) || assembly.approvedReuseAssetIds.length > videos.length) inputFail("Invalid replay approval.");
+      approvedReuseAssetIds = Object.freeze(assembly.approvedReuseAssetIds.map((id) => safeIdentity(id, "approved replay ID")));
+      if (new Set(approvedReuseAssetIds).size !== approvedReuseAssetIds.length || approvedReuseAssetIds.some((id) => !videos.some((video) => video.id === id))) inputFail("Invalid replay asset.");
+    }
+    let speedTargetIds: readonly string[] | undefined;
+    if (assembly.speedTargetIds !== undefined) {
+      if (!assembly.coverage || !Array.isArray(assembly.speedTargetIds) || assembly.speedTargetIds.length > LYRIC_TIMELINE_CLIP_LIMIT) inputFail("Invalid speed target scope.");
+      speedTargetIds = Object.freeze(assembly.speedTargetIds.map((id) => safeIdentity(id, "approved speed target")));
+      if (new Set(speedTargetIds).size !== speedTargetIds.length) inputFail("Duplicate speed targets.");
+    }
+    let song: AssemblyBindings["song"];
+    if (assembly.song !== undefined) {
+      if (!plainRecord(assembly.song)) inputFail("Invalid assembly song.");
+      exactKeys(assembly.song, ["id", "durationMs", "digest"], "assembly song", ["range", "playbackRate"]);
+      const { durationMs, digest } = assembly.song;
+      if (typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) || durationMs < 50
+        || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) inputFail("Invalid assembly song properties.");
+      const range = parseSongSourceRange(assembly.song.range, durationMs);
+      const playbackRate = parseSongRate(assembly.song.playbackRate, Boolean(assembly.coverage && range));
+      song = Object.freeze({ id: safeIdentity(assembly.song.id, "assembly song ID"), durationMs, digest, ...(range ? { range } : {}), ...(playbackRate ? { playbackRate } : {}) });
+    }
+    timelineAssembly = Object.freeze({ videos: Object.freeze(videos), ...(speedTargetIds ? { speedTargetIds } : {}), ...(approvedReuseAssetIds ? { approvedReuseAssetIds } : {}), ...(song ? { song } : {}), ...(assembly.coverage === true ? { coverage: true as const } : {}) });
+  }
+  let songTiming: CompiledPlanExecutionInput["songTiming"];
+  if (value.songTiming !== undefined) {
+    const song = value.songTiming;
+    if ((value.compiledPlan.mode !== "SEMANTIC_REORDER" && !isAssembly) || !plainRecord(song)) {
+      inputFail("songTiming is only allowed for a semantic reorder.");
+    }
+    exactKeys(song, ["durationMs", "timing"], "songTiming", ["digest", "range", "partial", "playbackRate"]);
+    if (song.partial !== undefined && (!timelineAssembly?.coverage || song.partial !== true)) inputFail("Invalid partial lyric coverage.");
+    if (song.digest !== undefined && (typeof song.digest !== "string" || !/^[0-9a-f]{64}$/.test(song.digest))) inputFail("Invalid song digest.");
+    const { durationMs, timing } = song;
+    if (typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) || durationMs <= 0
+      || !Array.isArray(timing) || timing.length > (isAssembly ? LYRIC_TIMELINE_CLIP_LIMIT : 10)) {
+      inputFail("songTiming must contain a positive duration and a bounded list of bindings.");
+    }
+    const bindings = timing.map((binding, index) => {
+      const path = `songTiming.timing[${index}]`;
+      if (!plainRecord(binding)) inputFail(`${path} must be an object.`);
+      exactKeys(binding, ["assetId", "cueId"], path, isAssembly ? ["clipId"] : []);
+      return Object.freeze({ assetId: safeIdentity(binding.assetId, path), cueId: safeIdentity(binding.cueId, path),
+        ...(binding.clipId === undefined ? {} : { clipId: safeIdentity(binding.clipId, path) }) });
+    });
+    const range = parseSongSourceRange(song.range, durationMs);
+    const playbackRate = parseSongRate(song.playbackRate, Boolean(timelineAssembly?.coverage && range));
+    songTiming = Object.freeze({ durationMs, ...(playbackRate ? { playbackRate } : {}), timing: Object.freeze(bindings), ...(range ? { range } : {}),
+      ...(song.partial === true ? { partial: true as const } : {}),
+      ...(typeof song.digest === "string" ? { digest: song.digest } : {}) });
+  }
   return Object.freeze({
     preExecutionProject: value.preExecutionProject,
     compiledPlan: value.compiledPlan as CompiledNarrativeActionPlan,
@@ -292,6 +388,8 @@ export function parseCompiledPlanExecutionInput(value: unknown): CompiledPlanExe
     expectedProjectUpdatedAt: exactIsoTimestamp(value.expectedProjectUpdatedAt, "expectedProjectUpdatedAt"),
     executionUpdatedAt: exactIsoTimestamp(value.executionUpdatedAt, "executionUpdatedAt"),
     ...(constraintContext ? { constraintContext } : {}),
+    ...(songTiming ? { songTiming } : {}),
+    ...(timelineAssembly ? { timelineAssembly } : {}),
     ...(rejectedOperationTuples ? { rejectedOperationTuples } : {}),
   });
 }
@@ -459,6 +557,29 @@ function comparePreservation(
   });
 }
 
+
+/** Validate the canonical split result against the existing split primitive. */
+function splitPreservation(before: EditorProject, after: EditorProject, action: EditorAIPlanAction): ProjectPreservationEvidence {
+  try {
+    const expected = cloneProject(before);
+    const track = expected.tracks.find((row) => row.type === "video" && !row.locked && row.clips.some((clip) => clip.id === action.targetId));
+    if (!track || expected.captions.some((caption) => caption.videoClipId === action.targetId)) throw new Error();
+    const index = track.clips.findIndex((clip) => clip.id === action.targetId);
+    const output = after.tracks.find((row) => row.id === track.id)?.clips.slice(index, index + 2);
+    const oldIds = clipMap(before);
+    if (output?.length !== 2 || output.some((clip) => oldIds.has(clip.id))) throw new Error();
+    let idIndex = 0;
+    const children = splitTimelineClip({ ...track.clips[index], reason: action.reason },
+      Math.round(action.splitAtSeconds! * 1000), () => output[idIndex++].id);
+    track.clips.splice(index, 1, ...children);
+    if (stableJson(structuralProjectValue(expected)) === stableJson(structuralProjectValue(after))) {
+      return deepFreeze({ ...emptyPreservation(before), clipIdentityAndOrderPreserved: false });
+    }
+  } catch { /* Invalid output rolls back the entire project. */ }
+  return deepFreeze({ ...comparePreservation(before, after, new Set([action.targetId])),
+    protectedFieldsPreserved: false, unexpectedChanges: ["split:canonical-result-mismatch"] });
+}
+
 function compiledPlanFailure(plan: CompiledNarrativeActionPlan): CompiledPlanExecutionFailureCode | undefined {
   if (!plainRecord(plan)) return "COMPILED_PLAN_VALIDATION_BREACH";
   const actualKeys = Object.keys(plan);
@@ -470,7 +591,7 @@ function compiledPlanFailure(plan: CompiledNarrativeActionPlan): CompiledPlanExe
   }
   if (
     plan.schemaVersion !== 1
-    || plan.mode !== "INITIAL_PLAN"
+    || (plan.mode !== "INITIAL_PLAN" && plan.mode !== "CONFIRMED_VISUAL_SPLIT" && plan.mode !== "SEMANTIC_REORDER" && plan.mode !== "SEMANTIC_ASSEMBLY")
     || !plainRecord(plan.canonicalValidation)
     || plan.canonicalValidation.parser !== "parseAIEditingPlan"
     || plan.canonicalValidation.valid !== true
@@ -494,10 +615,16 @@ function compiledPlanFailure(plan: CompiledNarrativeActionPlan): CompiledPlanExe
     return "COMPILED_PLAN_VALIDATION_BREACH";
   }
   if (canonicalPlan.actions.length > COMPILED_PLAN_EXECUTION_LIMITS.maxActions) return "ACTION_BATCH_LIMIT";
-  if (canonicalPlan.actions.some((action) => action.type !== "MATCH_ASSET_TO_SEGMENT")) {
+  const allowedAction = plan.mode === "SEMANTIC_REORDER" ? "REORDER_CLIP" : plan.mode === "CONFIRMED_VISUAL_SPLIT" ? "SPLIT_CLIP" : "MATCH_ASSET_TO_SEGMENT";
+  const assembly = plan.mode === "SEMANTIC_ASSEMBLY";
+  if (canonicalPlan.actions.some((action) => assembly
+    ? !ASSEMBLY_ACTIONS.some((type) => type === action.type) : action.type !== allowedAction)
+    || (assembly && (canonicalPlan.actions.length < 1 || canonicalPlan.actions.length > 20))
+    || (plan.mode === "CONFIRMED_VISUAL_SPLIT" && canonicalPlan.actions.length !== 1)
+    || (plan.mode === "SEMANTIC_REORDER" && (canonicalPlan.actions.length < 1 || canonicalPlan.actions.length > 9))) {
     return "COMPILED_PLAN_VALIDATION_BREACH";
   }
-  if (new Set(canonicalPlan.actions.map((action) => action.targetId)).size !== canonicalPlan.actions.length) {
+  if (new Set(canonicalPlan.actions.map((action) => assembly ? action.type + ":" + action.targetId : action.targetId)).size !== canonicalPlan.actions.length) {
     return "CONFLICTING_BATCH";
   }
   if (new Set(canonicalPlan.actions.map((action) => stableJson(action))).size !== canonicalPlan.actions.length) {
@@ -516,9 +643,9 @@ function compiledPlanFailure(plan: CompiledNarrativeActionPlan): CompiledPlanExe
     indices.add(link.actionIndex!);
     const action = canonicalPlan.actions[link.actionIndex!];
     if (
-      link.actionType !== "MATCH_ASSET_TO_SEGMENT"
+      link.actionType !== action.type
       || link.targetClipId !== action.targetId
-      || link.selectedAssetId !== action.assetId
+      || link.selectedAssetId !== (action.assetId || undefined)
     ) return "COMPILED_PLAN_VALIDATION_BREACH";
   }
   return undefined;
@@ -668,6 +795,32 @@ export function executeCompiledNarrativeActionPlan(
     });
   }
 
+  let expectedReorder: EditorProject | undefined;
+  if (input.compiledPlan.mode === "SEMANTIC_REORDER" || input.timelineAssembly) {
+    try {
+      expectedReorder = input.timelineAssembly
+        ? applyTimelineAssembly(preProject, actions, input.timelineAssembly, new Set(input.ownedAssetIds), !!input.songTiming?.timing.length)
+        : actions.reduce((project, action) => previewSemanticReorder(project, action, !!input.songTiming), preProject);
+      if ((input.timelineAssembly?.song && (input.songTiming?.durationMs !== input.timelineAssembly.song.durationMs
+        || input.songTiming?.digest !== input.timelineAssembly.song.digest
+        || input.songTiming?.playbackRate !== input.timelineAssembly.song.playbackRate
+        || !sameSongSelection(audioSelectionForSong(input.timelineAssembly.song.durationMs, input.timelineAssembly.song.range),
+          audioSelectionForSong(input.songTiming.durationMs, input.songTiming.range))))
+        || (input.timelineAssembly && preProject.audioSelection.sourceDurationMs > 0 && !input.songTiming)) {
+        throw new Error("Song duration is not bound to the reviewed plan.");
+      }
+      const timedInserts = actions.filter((action) => action.type === "INSERT_VIDEO_CLIP" && action.sourceInMs !== undefined);
+      if (input.timelineAssembly?.coverage && !input.songTiming?.partial) throw new Error("Coverage requires verified song timing scope.");
+      if (timedInserts.length && (!input.songTiming || (!input.timelineAssembly?.coverage && input.songTiming.timing.length !== timedInserts.length)
+        || input.songTiming.timing.some((row) => !timedInserts.some((action) => action.targetId === row.clipId && row.assetId === action.assetId)))) {
+        throw new Error("Ranged inserts must match the reviewed lyric cue bindings.");
+      }
+      if (input.timelineAssembly?.speedTargetIds?.some(id => input.songTiming?.timing.some(cue => cue.clipId === id))) throw new Error("Timed semantic shots cannot be slowed.");
+      if (input.songTiming?.playbackRate && input.songTiming.timing.length) throw new Error("Retimed song conflicts with locked semantic intervals.");
+      if (input.songTiming) assertSongReorderTiming(expectedReorder, input.songTiming);
+    }
+    catch { return failedResult(preProject, input.compiledPlan, fingerprint, "CANONICAL_APPLY_REJECTED"); }
+  }
   const workingProject = cloneProject(preProject);
   const applyPlan = dependencies.applyPlan ?? applyAIEditingPlan;
   let applied: EditorAIApplyResult;
@@ -677,6 +830,7 @@ export function executeCompiledNarrativeActionPlan(
       ownedAssetIds: new Set(input.ownedAssetIds),
       audioSourceDurationMs: workingProject.audioSelection.sourceDurationMs,
       nowIso: input.executionUpdatedAt,
+      ...(input.timelineAssembly ? { timelineAssembly: input.timelineAssembly, assemblyUsesTimedCaptions: !!input.songTiming?.timing.length } : {}),
       ...(constraintContext ? {
         constraintSet: constraintContext.constraintSet,
         constraintContext: {
@@ -745,7 +899,14 @@ export function executeCompiledNarrativeActionPlan(
     );
   }
   const targetIds = new Set(actions.map((action) => action.targetId));
-  const preservation = comparePreservation(preProject, candidatePostProject, targetIds);
+  const preservation = input.compiledPlan.mode === "CONFIRMED_VISUAL_SPLIT"
+    ? splitPreservation(preProject, candidatePostProject, actions[0])
+    : expectedReorder && stableJson(structuralProjectValue(expectedReorder)) === stableJson(structuralProjectValue(candidatePostProject))
+      ? deepFreeze({ ...emptyPreservation(preProject), clipIdentityAndOrderPreserved: false, targetTimelineAndTransformPreserved: false })
+      : comparePreservation(preProject, candidatePostProject, targetIds);
+  if (expectedReorder && stableJson(structuralProjectValue(expectedReorder)) !== stableJson(structuralProjectValue(candidatePostProject))) {
+    return failedResult(preProject, input.compiledPlan, fingerprint, "PRESERVATION_CONTRACT_BREACH");
+  }
   if (!preservation.protectedFieldsPreserved) {
     return failedResult(
       preProject,
@@ -757,7 +918,8 @@ export function executeCompiledNarrativeActionPlan(
     );
   }
   const statuses = actions.map((action) => (
-    targetChanged(preProject, candidatePostProject, action) ? "APPLIED" as const : "NO_OP" as const
+    (action.type === "SET_PRIMARY_SONG" ? preProject.primarySongAssetId !== candidatePostProject.primarySongAssetId
+      : targetChanged(preProject, candidatePostProject, action)) ? "APPLIED" as const : "NO_OP" as const
   ));
   const actionResults = actionEvidence(input.compiledPlan, statuses);
   const appliedActionCount = statuses.filter((status) => status === "APPLIED").length;

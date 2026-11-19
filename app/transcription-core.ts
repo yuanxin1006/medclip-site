@@ -15,6 +15,7 @@ export type TranscriptionChunk = {
   text?: string;
   timestamp?: [number | null, number | null];
   confidence?: number;
+  lyricWindow?: true;
 };
 
 export type TranscriptionOutput = {

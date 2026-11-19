@@ -5,6 +5,7 @@ import type { CompiledNarrativeActionPlan } from "./editor-narrative-action-comp
 import type { CompiledPlanExecutionResult } from "./editor-compiled-plan-execution.ts";
 import type { ConstraintSetV1 } from "./editor-constraints.ts";
 import type { ProposalConstraintContextV1 } from "./editor-constraint-negotiation.ts";
+import { MAX_VISUAL_BOUNDARY_ASSETS, parseVisualBoundaryEvidence, type VisualBoundaryEvidence } from "./editor-visual-boundary-evidence.ts";
 
 export const PLAN_EVIDENCE_SCHEMA_VERSION = 2 as const;
 export const PLAN_EVIDENCE_LIMITS = Object.freeze({ maxEntries: 128, maxAlternatives: 3, maxTextLength: 240 });
@@ -18,6 +19,7 @@ export type PlanEvidenceEntry = Readonly<{
   intervalId: string;
   interval: Readonly<{ startMs: number; endMs: number; caption: string; concepts: readonly string[] }>;
   selectedAssetId?: string;
+  visualBoundaryAssetIds?: readonly string[];
   matching?: Readonly<{
     semanticScore: number; usabilityScore: number; timingScore: number; repetitionPenalty: number;
     totalScore: number; matchedConcepts: readonly string[]; supportingSegmentIds: readonly string[];
@@ -33,6 +35,7 @@ export type PlanEvidenceEntry = Readonly<{
     provenance: HumanReviewProvenance;
     originalAssetId?: string;
     selectedAssetId?: string;
+    splitSourceMs?: number;
   }>;
   executedAction?: Readonly<{ actionIndex: number; actionType: string; targetId: string; assetId?: string; reason: string }>;
   executionDisposition?: "EXECUTED" | "EXECUTION_FAILED" | "NOT_EXECUTED_USER_REJECTED" | "NOT_EXECUTED_NO_ACTION";
@@ -52,6 +55,7 @@ export type PlanEvidence = Readonly<{
   planId: string;
   lifecycleStatus: PlanEvidenceLifecycleStatus;
   entries: readonly PlanEvidenceEntry[];
+  visualBoundaryEvidence?: readonly VisualBoundaryEvidence[];
   summary: Readonly<{
     resolvedIntervalCount: number; unresolvedIntervalCount: number; compiledActionCount: number;
     averageSemanticScore: number | null; narrativeEvidenceAvailable: boolean; preProjectReference: string;
@@ -152,6 +156,8 @@ export function createPlanEvidence(value: unknown): PlanEvidence {
   if (intervals.length !== rankedCandidateSets.length || intervals.length !== narrativePlan.intervalPlans.length) fail("PlanEvidence intervals and upstream evidence must align.");
   const before = clipMap(preProject);
   const after = execution ? clipMap(execution.postProject) : undefined;
+  const visualByAsset = new Map<string, VisualBoundaryEvidence>();
+  const visualAssets = new Map(preProject.assets.map((asset) => [asset.id, asset]));
   const entries: PlanEvidenceEntry[] = intervals.map((interval, index) => {
     const ranked: RankedCandidateSet = rankedCandidateSets[index]; const narrative = narrativePlan.intervalPlans[index];
     if (ranked.intervalId !== interval.id || narrative.intervalId !== interval.id) fail("PlanEvidence interval identities do not align.");
@@ -167,11 +173,28 @@ export function createPlanEvidence(value: unknown): PlanEvidence {
           : run?.status === "FAILED" || run?.status === "ROLLED_BACK" || run?.status === "NOT_RUN" || execution.status === "FAILED" && link?.actionIndex !== undefined ? "FAILED"
             : run?.status === "APPLIED" ? "APPLIED" : "FAILED";
     const proposalEntryId = `e-${hash(`${interval.id}\u0000${link?.actionIndex ?? -1}\u0000${targetId ?? "unresolved"}\u0000${selectedAssetId ?? "none"}`)}`;
+    const visualBoundaryAssetIds: string[] = [];
+    const orderedVisualCandidates = [
+      ...ranked.candidates.filter((candidate) => candidate.assetId === selectedAssetId),
+      ...ranked.candidates.filter((candidate) => candidate.assetId !== selectedAssetId),
+    ];
+    for (const candidate of orderedVisualCandidates) {
+      if (!candidate.visualBoundaryEvidence) continue;
+      const asset = visualAssets.get(candidate.assetId);
+      if (!asset) fail("Visual boundary evidence references a missing project asset.");
+      if (!visualByAsset.has(asset.id)) {
+        visualByAsset.set(asset.id, parseVisualBoundaryEvidence(candidate.visualBoundaryEvidence, {
+          assetId: asset.id, durationMs: asset.durationMs,
+        }));
+      }
+      if (visualBoundaryAssetIds.length < PLAN_EVIDENCE_LIMITS.maxAlternatives + 1) visualBoundaryAssetIds.push(asset.id);
+    }
     const entryWithoutExplanation: Omit<PlanEvidenceEntry, "explanation"> = {
       id: proposalEntryId, proposalEntryId,
       intervalId: interval.id,
       interval: Object.freeze({ startMs: interval.timelineStartMs, endMs: interval.timelineEndMs, caption: interval.text, concepts: Object.freeze([...interval.concepts]) }),
       ...(selectedAssetId ? { selectedAssetId } : {}),
+      ...(visualBoundaryAssetIds.length ? { visualBoundaryAssetIds: Object.freeze(visualBoundaryAssetIds) } : {}),
       ...(narrative.status === "resolved" ? { matching: Object.freeze({
         semanticScore: narrative.matchEvidence.semanticScore, usabilityScore: narrative.matchEvidence.usabilityScore,
         timingScore: narrative.matchEvidence.timingScore, repetitionPenalty: narrative.matchEvidence.repetitionPenalty,
@@ -214,12 +237,16 @@ export function createPlanEvidence(value: unknown): PlanEvidence {
   const transformsUnchanged = execution && after ? [...targetIds].every((id) => {
     const a = before.get(id); const b = after.get(id); return !a || !b || stable(a.transform) === stable(b.transform);
   }) : undefined;
-  const material = { sourceProjectFingerprint: createEditorProjectFingerprint(preProject), intervals, narrativePlan, compiledPlan, constraintContext: constraintContext ?? null };
+  const visualBoundaryEvidence = Object.freeze([...visualByAsset.values()]);
+  if (visualBoundaryEvidence.length > MAX_VISUAL_BOUNDARY_ASSETS) fail("Visual evidence exceeds the asset limit.");
+  const material = { sourceProjectFingerprint: createEditorProjectFingerprint(preProject), intervals, narrativePlan, compiledPlan, constraintContext: constraintContext ?? null,
+    ...(visualBoundaryEvidence.length ? { visualBoundaryEvidence } : {}) };
   return Object.freeze({
     schemaVersion: PLAN_EVIDENCE_SCHEMA_VERSION,
     planId: `plan-${hash(stable(material))}`,
     lifecycleStatus: execution ? execution.status === "FAILED" ? "EXECUTION_FAILED" : "EXECUTED" : "PENDING_REVIEW",
     entries: Object.freeze(entries),
+    ...(visualBoundaryEvidence.length ? { visualBoundaryEvidence } : {}),
     summary: Object.freeze({
       resolvedIntervalCount: resolved.length,
       unresolvedIntervalCount: entries.length - resolved.length,
@@ -299,6 +326,15 @@ export function parsePlanEvidence(value: unknown): PlanEvidence {
     }
   }
   const ids = new Set<string>();
+  const visualAssetIds = new Set<string>();
+  if (value.visualBoundaryEvidence !== undefined) {
+    if (!Array.isArray(value.visualBoundaryEvidence) || value.visualBoundaryEvidence.length > MAX_VISUAL_BOUNDARY_ASSETS) fail("Visual evidence exceeds the asset limit.");
+    for (const raw of value.visualBoundaryEvidence) {
+      const evidence = parseVisualBoundaryEvidence(raw);
+      if (visualAssetIds.has(evidence.assetId)) fail("Duplicate visual evidence asset.");
+      visualAssetIds.add(evidence.assetId);
+    }
+  }
   for (const item of value.entries) {
     if (!plainRecord(item) || typeof item.id !== "string" || item.proposalEntryId !== item.id || ids.has(item.id)
       || !["PENDING_REVIEW", "APPLIED", "NO_OP", "FAILED", "NOT_EXECUTED", "UNRESOLVED"].includes(String(item.status))
@@ -306,6 +342,10 @@ export function parsePlanEvidence(value: unknown): PlanEvidence {
       || !Number.isSafeInteger(item.interval.startMs) || !Number.isSafeInteger(item.interval.endMs)
       || Number(item.interval.endMs) <= Number(item.interval.startMs) || typeof item.interval.caption !== "string"
       || !Array.isArray(item.interval.concepts) || typeof item.explanation !== "string") fail("PlanEvidence contains an invalid entry.");
+    if (item.visualBoundaryAssetIds !== undefined && (!Array.isArray(item.visualBoundaryAssetIds)
+      || item.visualBoundaryAssetIds.length > PLAN_EVIDENCE_LIMITS.maxAlternatives + 1
+      || new Set(item.visualBoundaryAssetIds).size !== item.visualBoundaryAssetIds.length
+      || item.visualBoundaryAssetIds.some((id) => typeof id !== "string" || !visualAssetIds.has(id)))) fail("Invalid visual evidence reference.");
     if (value.lifecycleStatus === "PENDING_REVIEW" && (item.status === "APPLIED" || item.status === "NO_OP" || item.status === "FAILED" || item.status === "NOT_EXECUTED" || item.beforeAfter !== undefined || item.actionResultStatus !== undefined)) {
       fail("Pending evidence contains fabricated execution state.");
     }
@@ -320,11 +360,15 @@ export function parsePlanEvidence(value: unknown): PlanEvidence {
         || (item.humanReview.decision === "ACCEPTED" && item.humanReview.provenance !== "USER_ACCEPTED")
         || (item.humanReview.decision === "REJECTED" && item.humanReview.provenance !== "USER_REJECTED")
         || (item.humanReview.decision === "MODIFIED" && (item.humanReview.provenance !== "USER_MODIFIED"
-          || typeof item.humanReview.originalAssetId !== "string" || typeof item.humanReview.selectedAssetId !== "string"))) {
+                    || typeof item.humanReview.originalAssetId !== "string"
+          || (plainRecord(item.compiledAction) && item.compiledAction.actionType === "SPLIT_CLIP"
+            ? !Number.isSafeInteger(item.humanReview.splitSourceMs) || Number(item.humanReview.splitSourceMs) < 0
+            : typeof item.humanReview.selectedAssetId !== "string")))) {
         fail("PlanEvidence contains invalid human review provenance.");
       }
       if (item.humanReview.decision === "REJECTED" && (item.executedAction !== undefined || item.beforeAfter !== undefined || item.actionResultStatus !== undefined
-        || item.executionDisposition !== "NOT_EXECUTED_USER_REJECTED" || item.status !== "NOT_EXECUTED")) {
+        || item.executionDisposition !== "NOT_EXECUTED_USER_REJECTED"
+        || (item.status !== "NOT_EXECUTED" && !(item.status === "UNRESOLVED" && Array.isArray(item.visualBoundaryAssetIds) && item.visualBoundaryAssetIds.length)))) {
         fail("Rejected evidence must remain visibly unexecuted.");
       }
     }

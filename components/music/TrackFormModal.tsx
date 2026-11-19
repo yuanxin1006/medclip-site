@@ -1,17 +1,15 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { readAudioDurationSeconds, validateAudioFile, validateCoverFile } from "../../lib/music/files";
 import {
   createTrack,
-  publishTrack,
   removeTrackAsset,
   updateTrack,
   uploadTrackAudio,
   uploadTrackCover,
 } from "../../lib/music/tracks";
 import type { MusicTrack } from "../../lib/music/types";
-import { hasUnsavedTrackChanges, isTrackPublishReady } from "../../lib/music/workflow";
 
 type TrackFormModalProps = {
   defaultArtist: string;
@@ -25,10 +23,8 @@ function messageFrom(error: unknown): string {
 }
 
 function stateLabel(track: MusicTrack | null, incomplete: boolean): string {
-  if (incomplete) return "Upload incomplete";
-  if (track?.published) return "Published";
-  if (track?.audio_path && track.duration_seconds && track.duration_seconds > 0) return "Ready to publish";
-  return "Draft";
+  if (incomplete) return "上传未完成";
+  return track?.audio_path ? "仅自己可见" : "草稿";
 }
 
 export default function TrackFormModal({ defaultArtist, initialTrack = null, onChanged, onClose }: TrackFormModalProps) {
@@ -43,23 +39,6 @@ export default function TrackFormModal({ defaultArtist, initialTrack = null, onC
   const [incomplete, setIncomplete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
-  const { canPublish, hasUnsavedChanges } = useMemo(() => {
-    const publishState = {
-      artistName,
-      audioSelected: audioFile !== null,
-      coverSelected: coverFile !== null,
-      description,
-      genre,
-      incomplete,
-      title,
-      track,
-    };
-    return {
-      canPublish: isTrackPublishReady(publishState),
-      hasUnsavedChanges: hasUnsavedTrackChanges(publishState),
-    };
-  }, [artistName, audioFile, coverFile, description, genre, incomplete, title, track]);
 
   const saveDraft = async () => {
     setError(null);
@@ -168,11 +147,7 @@ export default function TrackFormModal({ defaultArtist, initialTrack = null, onC
       setAudioFile(null);
       setCoverFile(null);
       setIncomplete(false);
-      const savedMessage = current.published
-        ? "更改已保存，作品保持发布状态。"
-        : current.audio_path
-          ? "草稿已保存，确认信息后可单独点击发布。"
-          : "草稿已保存，可稍后继续上传音频。";
+      const savedMessage = current.audio_path ? "私有歌曲已保存。" : "草稿已保存，可稍后继续上传音频。";
       const finalMessage = cleanupWarnings.length > 0 ? `${savedMessage} 注意：${cleanupWarnings.join("、")}。` : savedMessage;
       setNotice(finalMessage);
       try {
@@ -192,24 +167,6 @@ export default function TrackFormModal({ defaultArtist, initialTrack = null, onC
     }
   };
 
-  const publish = async () => {
-    if (!track || !canPublish) return;
-    setBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const published = await publishTrack(track.id);
-      setTrack(published);
-      setIncomplete(false);
-      setNotice("作品已发布，其他访客现在可以浏览和播放。");
-      await onChanged();
-    } catch (publishError) {
-      setError(messageFrom(publishError));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="platform-modal-backdrop" role="presentation">
       <section aria-labelledby="track-form-title" aria-modal="true" className="platform-modal music-track-modal" role="dialog">
@@ -218,7 +175,7 @@ export default function TrackFormModal({ defaultArtist, initialTrack = null, onC
           <h2 id="track-form-title">{initialTrack ? "编辑作品" : "上传作品"}</h2>
           <span className="music-work-status">{stateLabel(track, incomplete)}</span>
         </div>
-        <p>先保存草稿。上传音频并读取时长后可发布。</p>
+        <p>保存的歌曲仅自己可播放。</p>
         <form className="platform-form" onSubmit={(event) => { event.preventDefault(); void saveDraft(); }}>
           <label>歌曲名称<input disabled={busy} maxLength={120} onChange={(event) => setTitle(event.target.value)} required value={title} /></label>
           <label>创作者<input disabled={busy} maxLength={120} onChange={(event) => setArtistName(event.target.value)} required value={artistName} /></label>
@@ -236,14 +193,8 @@ export default function TrackFormModal({ defaultArtist, initialTrack = null, onC
           </label>
           {error && <p className="music-form-message is-error" role="alert">{error}</p>}
           {notice && <p className="music-form-message is-success" role="status">{notice}</p>}
-          {track && !track.published && hasUnsavedChanges && !error && (
-            <p className="music-form-message" role="status">请先保存当前修改，再发布作品。</p>
-          )}
           <div className="music-form-actions">
             <button className="platform-secondary-button" disabled={busy} type="submit">{busy ? "正在处理…" : "保存草稿 / 上传文件"}</button>
-            <button className="platform-primary-button" disabled={busy || !canPublish} onClick={() => void publish()} type="button">
-              {track?.published ? "已发布" : "发布作品"}
-            </button>
           </div>
         </form>
       </section>

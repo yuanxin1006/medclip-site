@@ -21,3 +21,14 @@ export function exportHasUnitSpeed(s:ExportSegment){
   &&(s.sourceEnd===undefined||Math.abs(s.sourceEnd-(s.sourceStart??0)-(s.end-s.start))<.0011);
 }
 export function exportSampleRange(start:number,end:number,rate:number){return{start:Math.round(start*rate),end:Math.round(end*rate)};}
+
+/** A continuous song export consumes exactly one source sample per output sample. */
+export function exactSongSampleRange(selection: { sourceInMs: number; sourceOutMs: number }, duration: number, sampleRate: number, decodedSamples: number) {
+  const { sourceInMs, sourceOutMs } = selection;
+  const range = exportSampleRange(sourceInMs / 1000, sourceOutMs / 1000, sampleRate);
+  if (!Number.isSafeInteger(sourceInMs) || !Number.isSafeInteger(sourceOutMs) || sourceInMs < 0 || sourceOutMs <= sourceInMs
+    || range.end > decodedSamples || range.end - range.start !== Math.round(duration * sampleRate)) {
+    throw new Error("所选歌曲区间与解码样本或成片时长不一致，已停止导出。");
+  }
+  return range;
+}

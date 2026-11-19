@@ -44,6 +44,18 @@ export type BYOKDatabase = {
     };
     Views: Record<string, never>;
     Functions: {
+      medclip_reserve_frame_vision_call: {
+        Args: { target_user_id: string; target_request_id: string };
+        Returns: boolean;
+      };
+      medclip_record_frame_observations: {
+        Args: { target_user_id: string; target_record: unknown };
+        Returns: boolean;
+      };
+      medclip_check_local_frame_preflight: {
+        Args: { target_user_id: string; target_request_id: string; target_binding: string; store_binding: boolean };
+        Returns: boolean;
+      };
       medclip_get_ai_provider_credential: {
         Args: { target_user_id: string; target_provider: string };
         Returns: SavedCredentialRow[];

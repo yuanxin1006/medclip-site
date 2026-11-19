@@ -1,4 +1,3 @@
-import {outputCanvasSize} from "./editor-output-settings.ts";
 import type { TimelineCaption } from "./editor-core.ts";
 
 export type CaptionProvenance = "ASR" | "IMPORTED_SRT" | "IMPORTED_VTT" | "IMPORTED_ASS" | "MANUAL";
@@ -272,17 +271,16 @@ export function drawEditorCaptionAt(
   context.fillStyle = style.color;
   context.textAlign = style.alignment;
   context.textBaseline = "middle";
-
+  const x = style.x * canvasWidth;
+  const y = style.y * canvasHeight;
   const lines=captionTextLayout(caption.text,t=>context.measureText(t).width,canvasWidth*.84);
   const lineHeight=Math.max(12,Math.round(style.fontSize*scale))*1.4;
-  const anchor=captionSafeAnchor(style,canvasWidth,canvasHeight,Math.max(...lines.map(line=>context.measureText(line).width),0),lines.length*lineHeight);
-  const x=anchor.x,y=anchor.y;
   lines.forEach((line,index)=>{const lineY=y+(index-(lines.length-1)/2)*lineHeight;context.strokeText(line,x,lineY);context.fillText(line,x,lineY);});
   context.restore();
   return caption;
 }
 
-export function captionCanvasSize(ratio:string){return outputCanvasSize(ratio);}
+export { outputCanvasSize as captionCanvasSize } from "./editor-output-ratio.ts";
 export function captionTextLayout(text:string,measure:(text:string)=>number,maxWidth:number):string[]{
  const lines:string[]=[];
  for(const paragraph of text.replace(/\r/g,"").split("\n")){
@@ -300,10 +298,3 @@ export function captionTimelineHasOverlap(captions:readonly TimelineCaption[]){
  return false;
 }
 export function captionOutlineColor(color:string){return isLightColor(color)?"rgba(0, 0, 0, 0.9)":"rgba(255, 255, 255, 0.9)";}
-
-export function captionSafeAnchor(style:CaptionPresentation,width:number,height:number,blockWidth:number,blockHeight:number){
- const margin=Math.max(2,Math.round(width/420))*2;
- if(blockHeight>height-margin*2||blockWidth>width-margin*2)throw Error('字幕内容超出当前画布，请减小字号或拆分字幕后导出；未截断文本。');
- const left=style.alignment==='left'?0:style.alignment==='right'?blockWidth:blockWidth/2;
- return {x:clamp(style.x*width,margin+left,width-margin-(blockWidth-left)),y:clamp(style.y*height,margin+blockHeight/2,height-margin-blockHeight/2)};
-}

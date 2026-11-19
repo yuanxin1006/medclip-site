@@ -1,5 +1,5 @@
 import { FunctionsHttpError } from "@supabase/supabase-js";
-import { getTrackAudioSignedUrl, getOwnTracks } from "../music/tracks";
+import { getOwnTracks } from "../music/tracks";
 import { getSupabaseBrowserClient } from "../supabase/client";
 import {
   type MusicGenerationGateway,
@@ -100,16 +100,16 @@ export function createRemoteMusicGenerationGateway(): MusicGenerationGateway {
       const safeTrackId = requireOperationId(trackId);
       const tracks = await getOwnTracks();
       const track = tracks.find((candidate) => candidate.id.toLowerCase() === safeTrackId);
-      if (!track || !track.audio_path || track.published) {
+      if (!track || !track.audio_path) {
         throw new MusicGenerationProductError("TRACK_UNAVAILABLE", "生成歌曲草稿暂时无法读取。");
       }
-      const asset = await getTrackAudioSignedUrl(track);
       return {
         trackId: track.id,
         title: track.title,
         artist: track.artist_name,
         durationSeconds: track.duration_seconds ?? 0,
-        src: asset.signedUrl,
+        src: "",
+        audioPath: track.audio_path,
         source: "medclip_storage",
       };
     },

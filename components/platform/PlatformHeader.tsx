@@ -18,7 +18,6 @@ export default function PlatformHeader() {
   const [signingOut, setSigningOut] = useState(false);
   const { user, displayName, loading, signOut, error } = useAuth();
   const isHome = pathname === "/";
-  const hideRootNavigation = isHome && loading;
   const anonymousRoot = isHome && !loading && !user;
 
   const handleSignOut = async () => {
@@ -34,14 +33,14 @@ export default function PlatformHeader() {
   };
 
   return (
-    <>
     <header className={`platform-header ${styles.homeHeader}`}>
       <div className={`platform-header-inner ${styles.homeHeaderInner}`}>
         <Link className={`platform-brand ${styles.homeBrand}`} href="/" onClick={() => setMenuOpen(false)}>
           <span className={`platform-brand-mark ${styles.homeBrandMark}`}>M</span>
           <span>MedClip Studio</span>
         </Link>
-        <button
+        {anonymousRoot && <Link className={styles.homeLogin} href="/auth">登录 / 注册</Link>}
+        {(!isHome || user) && <button
           aria-expanded={menuOpen}
           aria-label="打开导航菜单"
           className={`platform-menu-toggle ${styles.homeMenuToggle}`}
@@ -49,9 +48,9 @@ export default function PlatformHeader() {
           type="button"
         >
           <span /><span /><span />
-        </button>
+        </button>}
         <nav className={`platform-nav ${menuOpen ? "is-open" : ""} ${styles.homeNav}`} aria-label="主导航">
-          {!hideRootNavigation && !anonymousRoot && navigationItems.map((item) => {
+          {(!isHome || user) && navigationItems.map((item) => {
             const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
             return (
               <Link
@@ -83,7 +82,7 @@ export default function PlatformHeader() {
                   {signingOut ? "退出中…" : "退出"}
                 </button>
               </>
-            ) : (
+            ) : !anonymousRoot ? (
               <Link
                 aria-current={pathname === "/auth" ? "page" : undefined}
                 className={pathname === "/auth" ? "is-active" : undefined}
@@ -92,12 +91,11 @@ export default function PlatformHeader() {
               >
                 登录 / 注册
               </Link>
-            )}
+            ) : null}
           </div>
+          {error && <span className="platform-auth-error" role="status">{error}</span>}
         </nav>
       </div>
     </header>
-    {error && <div className={styles.homeAuthStatus} data-auth-state-error role="status">{error}</div>}
-    </>
   );
 }

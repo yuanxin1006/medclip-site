@@ -1,5 +1,4 @@
 import { normalizeOverlay, type EditorOverlay } from "./editor-overlays.ts";
-import { isLocalMediaIdentity, type LocalMediaIdentity } from "./editor-local-media.ts";
 import { normalizeSecondaryAudioClip, type SecondaryAudioClip } from "./editor-secondary-audio.ts";
 
 export type AudioSelectionMode = "full" | "range";
@@ -34,8 +33,20 @@ export type TimelineCaption = {
   alignment?: "left" | "center" | "right";
   opacity?: number;
   fontSize?: number;
-  provenance?: "ASR" | "IMPORTED_SRT" | "IMPORTED_VTT" | "IMPORTED_ASS" | "MANUAL";
+  provenance?: "ASR" | "IMPORTED_SRT" | "IMPORTED_VTT" | "IMPORTED_ASS" | "MANUAL" | "REVIEWED_LYRIC";
+  lyricSongDigest?: string;
+  lyricSourceStartMs?: number;
+  lyricSourceEndMs?: number;
+  lyricSourceNeedsReview?: boolean;
+  lyricTextSource?: "USER_ORIGINAL" | "USER_REVISED";
+  lyricTimingSource?: "USER_REVIEWED_WHISPER" | "USER_REVIEWED_WINDOW" | "USER_SET" | "IMPORTED";
 };
+
+export function hasReviewedLyricTiming(cue: TimelineCaption, songDigest?: string) {
+  return !cue.needsReview && !cue.videoClipId && (cue.provenance === "IMPORTED_SRT"
+    || (cue.provenance === "REVIEWED_LYRIC" && !!songDigest && /^[0-9a-f]{64}$/.test(songDigest) && cue.lyricSongDigest === songDigest))
+    && (!cue.lyricSongDigest || cue.lyricSongDigest === songDigest);
+}
 
 export type SpeedPoint = {
   id: string;
@@ -86,7 +97,6 @@ export type EditorAssetRef = {
   name: string;
   kind: "视频" | "图片";
   durationMs: number;
-  mediaIdentity?: LocalMediaIdentity;
 };
 
 export type EditorProject = {
@@ -95,12 +105,13 @@ export type EditorProject = {
   title: string;
   updatedAt: string;
   durationMs: number;
-  /** Legacy presets (9:16, 16:9, 1:1), or exact custom output pixels as "width:height". */
   ratio: string;
   audioSelection: AudioSelection;
+  /** Local song assigned by a reviewed timeline plan. Null is an explicitly empty primary track. */
+  primarySongAssetId?: string | null;
+  primarySongDigest?: string;
+  primarySongPlaybackRate?: number;
   assets: EditorAssetRef[];
-  /** True once visual clips were established, including a timeline later emptied by the user. */
-  visualTimelineInitialized?: boolean;
   tracks: TimelineTrack[];
   captions: TimelineCaption[];
   /** Optional for backward compatibility with projects saved before V2.6A. */
@@ -755,6 +766,7 @@ export function parseEditorProject(value: string | null) {
       || !Array.isArray(parsed.tracks)
       || !Array.isArray(parsed.captions)
       || !parsed.audioSelection
+      || (parsed.primarySongPlaybackRate !== undefined && (typeof parsed.primarySongPlaybackRate !== "number" || !(parsed.primarySongPlaybackRate > 1 && parsed.primarySongPlaybackRate <= 1.05) || !parsed.primarySongAssetId))
     ) return null;
     const captions = parsed.captions
       .map((caption, index) => {
@@ -776,6 +788,15 @@ export function parseEditorProject(value: string | null) {
             ? { needsReview: caption.needsReview }
             : {}),
           ...(typeof caption.recognizedText === "string" ? { recognizedText: caption.recognizedText } : {}),
+          ...(typeof caption.lyricSongDigest === "string" && /^[0-9a-f]{64}$/.test(caption.lyricSongDigest)
+            ? { lyricSongDigest: caption.lyricSongDigest } : {}),
+          ...(Number.isSafeInteger(caption.lyricSourceStartMs) && Number.isSafeInteger(caption.lyricSourceEndMs)
+            && caption.lyricSourceStartMs! >= 0 && caption.lyricSourceEndMs! > caption.lyricSourceStartMs!
+            ? { lyricSourceStartMs: caption.lyricSourceStartMs, lyricSourceEndMs: caption.lyricSourceEndMs,
+                lyricSourceNeedsReview: !!caption.lyricSourceNeedsReview } : {}),
+          ...(caption.lyricTextSource === "USER_ORIGINAL" || caption.lyricTextSource === "USER_REVISED" ? { lyricTextSource: caption.lyricTextSource } : {}),
+          ...(["USER_REVIEWED_WHISPER", "USER_REVIEWED_WINDOW", "USER_SET", "IMPORTED"].includes(caption.lyricTimingSource ?? "")
+            ? { lyricTimingSource: caption.lyricTimingSource } : {}),
           ...(typeof caption.videoClipId === "string" && caption.videoClipId ? { videoClipId: caption.videoClipId } : {}),
           ...(typeof caption.boundaryClipped === "boolean"
             ? { boundaryClipped: caption.boundaryClipped }
@@ -798,7 +819,7 @@ export function parseEditorProject(value: string | null) {
           ...(typeof caption.fontSize === "number" && Number.isFinite(caption.fontSize)
             ? { fontSize: clamp(Math.round(caption.fontSize), 12, 120) }
             : {}),
-          ...(["ASR", "IMPORTED_SRT", "IMPORTED_VTT", "IMPORTED_ASS", "MANUAL"].includes(caption.provenance ?? "")
+          ...(["ASR", "IMPORTED_SRT", "IMPORTED_VTT", "IMPORTED_ASS", "MANUAL", "REVIEWED_LYRIC"].includes(caption.provenance ?? "")
             ? { provenance: caption.provenance as TimelineCaption["provenance"] }
             : {}),
         };
@@ -831,13 +852,6 @@ export function parseEditorProject(value: string | null) {
     return {
       ...parsed,
       schemaVersion: 2,
-      assets: (Array.isArray(parsed.assets) ? parsed.assets : []).filter(asset =>
-        asset && typeof asset.id === "string" && typeof asset.name === "string"
-        && (asset.kind === "视频" || asset.kind === "图片")).map(asset => {
-        if (asset.mediaIdentity === undefined || isLocalMediaIdentity(asset.mediaIdentity)) return asset;
-        // An invalid stored identity must not be accepted as an unverified legacy reference.
-        return { ...asset, mediaIdentity: { bytes: 0, contentSha256: "" } };
-      }),
       captions
     } as EditorProject;
   } catch {

@@ -60,9 +60,28 @@ test("short single-concept video produces one validated source segment", async (
   assert.deepEqual(result.analysis.segments[0].evidenceFrameMs, [600, 1_500, 2_400]);
   assert.equal(result.analysis.segments[0].confidence, 0.9);
   assert.equal(result.analysis.segments[0].usability, 0.5);
-  assert.equal(result.classifiedFrameCount, 3);
+  assert.equal(result.classifiedFrameCount, 7);
 });
 
+test("analysis matches requested seek times but records decoded source timestamps", async () => {
+  const durationMs = 3_000;
+  const result = await analyzeVideoAssetTwoStage({
+    assetId: "asset-a",
+    assetDurationMs: durationMs,
+    createdAt,
+    captureFrames: async (timestamps) => timestamps.map((requestedTimeMs) => Object.freeze({
+      assetId: "asset-a",
+      requestedTimeMs,
+      sourceTimeMs: requestedTimeMs - 1,
+      image: "fixture:decoded-frame",
+    })),
+    classifyFrame: async () => [{ label: "doctor", score: 0.9 }],
+  });
+  assert.equal(result.failures.length, 0);
+  assert.ok(result.coarse?.observations.every((item) => item.sourceTimeMs < durationMs));
+  assert.ok(result.coarse?.observations.every((item) => item.sourceTimeMs % 1 === 0));
+  assert.ok(result.analysis.segments[0].evidenceFrameMs.every((time) => time !== 0));
+});
 test("two coarse concept regions produce stable non-overlapping candidate ranges", async () => {
   const result = await fixturePipeline({
     durationMs: 12_000,
@@ -71,13 +90,41 @@ test("two coarse concept regions produce stable non-overlapping candidate ranges
       : [{ label: "test", score: 0.88 }, { label: "doctor", score: 0.12 }],
   });
   assert.deepEqual(result.candidates.map(({ startMs, endMs }) => [startMs, endMs]), [
-    [0, 3_900],
-    [3_900, 12_000],
+    [0, 4_800],
+    [4_800, 12_000],
   ]);
   assert.deepEqual(result.analysis.segments.map((segment) => segment.concepts[0]), ["doctor", "test"]);
   assert.equal(result.analysis.segments.every((segment) => segment.assetId === "asset-a"), true);
 });
 
+test("fast semantic changes retain an explicit source-time uncertainty bracket", () => {
+  const coarseTimes = [1_000, 3_000, 5_000, 7_000, 9_000];
+  const observations = coarseTimes.map((time) => observation(
+    time,
+    time < 4_100
+      ? [{ label: "doctor", score: 0.9 }]
+      : [{ label: "test", score: 0.9 }],
+  ));
+  const candidate = createCandidateSourceRanges({
+    assetId: "asset-a",
+    assetDurationMs: 10_000,
+    observations,
+  });
+  assert.equal(candidate.length, 2);
+  assert.deepEqual([candidate[0].startMs, candidate[0].endMs], [0, 4_000]);
+  assert.deepEqual(candidate[0].endBoundary, {
+    kind: "inferred-semantic-change",
+    estimateMs: 4_000,
+    evidenceWindowStartMs: 3_000,
+    evidenceWindowEndMs: 5_000,
+    fromConcept: "doctor",
+    toConcept: "test",
+  });
+  assert.equal(candidate[1].startBoundary.kind, "inferred-semantic-change");
+  assert.equal(candidate[0].endBoundary.kind === "inferred-semantic-change"
+    && candidate[0].endBoundary.evidenceWindowStartMs <= 4_100
+    && candidate[0].endBoundary.evidenceWindowEndMs >= 4_100, true);
+});
 test("ambiguous mixed concepts lower deterministic aggregate confidence", () => {
   const agreed = aggregateVideoFrameObservations("asset-a", [
     observation(100, [{ label: "doctor", score: 0.9 }, { label: "test", score: 0.1 }]),
@@ -193,7 +240,7 @@ test("coarse and fine duplicate timestamps are classified only once", async () =
   });
   assert.equal(seen.filter((time) => time === 1_500).length, 1);
   assert.equal(new Set(seen).size, seen.length);
-  assert.equal(result.classifiedFrameCount, 3);
+  assert.equal(result.classifiedFrameCount, 7);
 });
 
 test("worst-case analysis respects the fourteen-frame hard budget", async () => {
@@ -215,14 +262,14 @@ test("one classifier failure is recorded while successful frame identities remai
   const result = await fixturePipeline({
     durationMs: 4_000,
     classify: (time) => {
-      if (time === 1_000) throw new Error("fixture classifier failure");
+      if (time === 400) throw new Error("fixture classifier failure");
       return [{ label: "doctor", score: 0.8 }];
     },
   });
   assert.equal(result.failures.length, 1);
   assert.deepEqual(result.failures[0], {
     assetId: "asset-a",
-    sourceTimeMs: 1_000,
+    sourceTimeMs: 400,
     stage: "classification",
     message: "fixture classifier failure",
   });

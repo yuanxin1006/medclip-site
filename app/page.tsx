@@ -2,34 +2,26 @@
 
 import Link from "next/link";
 import { useAuth } from "../components/auth/AuthProvider";
-import AnonymousLandingGate from "../components/platform/AnonymousLandingGate";
 import styles from "./page.module.css";
+import HomeShowcase from "../components/works/HomeShowcase";
 
 export default function PlatformHome() {
   const { user, loading } = useAuth();
   const waveformBars = [34, 55, 42, 76, 48, 88, 57, 72, 41, 64, 91, 52, 70, 39, 61, 82, 47, 68, 43, 57, 77, 49, 65, 37];
-
-  if (loading) {
-    return <main className={`${styles.page} ${styles.entryPage}`}>
-      <section aria-live="polite" className={styles.entryCard}>正在恢复登录状态…</section>
-    </main>;
-  }
-
-  if (!user) {
-    return <main className={`${styles.page} ${styles.entryPage}`}>
-      <div className={styles.entryCard}><AnonymousLandingGate /></div>
-    </main>;
-  }
 
   return <main className={styles.page}>
     <section aria-labelledby="home-title" className={styles.hero}>
       <div className={styles.heroCopy}>
         <h1 id="home-title">把每一个灵感，变成值得珍藏的作品。</h1>
         
-        <div className={styles.heroActions}>
-          <Link className={`${styles.button} ${styles.primaryButton}`} href="/editor">开始视频剪辑 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
-          <Link className={`${styles.button} ${styles.secondaryButton}`} href="/music">浏览音乐作品 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
-        </div>
+        <div aria-label="首页主要操作" className={styles.heroActions}>{!loading && user ? <>
+          <Link className={styles.button + " " + styles.primaryButton} href="/music#my-works">我的作品 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
+          <Link className={styles.button + " " + styles.secondaryButton} href="/create-music">AI歌曲生成 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
+          <Link className={styles.button + " " + styles.secondaryButton} href="/editor">视频剪辑 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
+        </> : <>
+          <Link className={styles.button + " " + styles.primaryButton} href="/editor">开始视频剪辑 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
+          <Link className={styles.button + " " + styles.secondaryButton} href="/music">浏览音乐作品 <span aria-hidden="true" className={styles.buttonArrow}>↗</span></Link>
+        </>}</div>
       </div>
 
       <div aria-hidden="true" className={styles.heroVisual}>
@@ -61,6 +53,8 @@ export default function PlatformHome() {
         </div>
       </div>
     </section>
+
+    {!loading && user && <HomeShowcase key={user.id} ownerId={user.id} className={styles.showcase} />}
 
     <section aria-labelledby="features-title" className={styles.features}>
       <div className={styles.sectionHeading}>

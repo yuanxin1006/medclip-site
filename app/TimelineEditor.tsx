@@ -1,10 +1,7 @@
 "use client";
-import {OutputCanvasSettings} from "./OutputCanvasSettings";
-import {changeOutputCanvas,outputCanvasSize} from "./editor-output-settings";
-
+import { OUTPUT_ASPECT_RATIOS, isOutputAspectRatio, outputCanvasSize } from "./editor-output-ratio.ts";
 import {EditorCaptionView} from "./editor-caption-view";
 import {appendOwnedVisualAsset} from "./editor-workflow.ts";
-import type { LocalMediaIdentity } from "./editor-local-media.ts";
 
 import { ChangeEvent, PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -81,7 +78,6 @@ export type EditorMediaAsset = {
   duration?: number;
   preview?: string;
   mime?: string;
-  mediaIdentity?: LocalMediaIdentity;
 };
 
 type Selection = { kind: "clip" | "caption" | "overlay" | "secondary-audio"; id: string } | null;
@@ -95,7 +91,7 @@ type DragFeedback = {
 
 type Props = {
   visible?:boolean;
-  audioMode: "original" | "external" | "mix" | "silent";
+  outputRatioLocked?: boolean;
   project: EditorProject;
   initialUndoProject?: EditorProject | null;
   initialUndoProjects?: readonly EditorProject[];
@@ -103,12 +99,12 @@ type Props = {
   getPreviewTime: () => number | undefined;
   onClose: () => void;
   onProjectChange: (project: EditorProject) => void;
-  onDownloadSubtitles: (cues: TimelineCaption[]) => void;
   onPreviewTimeChange: (seconds: number, playing: boolean) => void;
   onInitialUndoConsumed?: () => void;
   onRender: () => void;
+  onSaveWork?: () => void;
+  cloudWork?: boolean;
   renderLabel: string;
-  outputSettingsDisabled?: boolean;
   activeConstraintSet?: ConstraintSetV1;
   creativeIntent?: CreativeIntentV1 | null;
   confirmedBindings?: readonly ConfirmedBindingRecordV1[];
@@ -134,43 +130,9 @@ function formatDragTime(valueMs: number) {
   return formatTimeMs(valueMs).replace(/\.(\d{2})\d$/, ".$1");
 }
 
-function projectContentEndMs(project: EditorProject) {
-  const clipEnd = project.tracks.flatMap((track) => track.clips)
-    .reduce((max, clip) => Math.max(max, clip.timelineEndMs), 0);
-  const captionEnd = project.captions.reduce((max, caption) => Math.max(max, caption.endMs), 0);
-  const overlayEnd = (project.overlays ?? []).reduce((max, overlay) => Math.max(max, overlay.endMs), 0);
-  const secondaryAudioEnd = (project.secondaryAudioClips ?? [])
-    .reduce((max, clip) => Math.max(max, secondaryAudioEndMs(clip)), 0);
-  return Math.max(1_000, clipEnd, captionEnd, overlayEnd, secondaryAudioEnd);
-}
-
-function durationAfterSpeedChange(
-  previous: EditorProject,
-  next: EditorProject,
-  audioMode: Props["audioMode"],
-) {
-  const independentAudioMode = audioMode === "external" || audioMode === "mix";
-  const previousContentEnd = projectContentEndMs(previous);
-  const nextContentEnd = projectContentEndMs(next);
-  const previousBlankTail = Math.max(0, previous.durationMs - previousContentEnd);
-  const selectedAudioMatchesProjectDuration = Math.abs(
-    previous.audioSelection.selectedDurationMs - previous.durationMs,
-  ) <= 50;
-  // Preserve a manually established blank tail. A duration that merely mirrors
-  // the audio selection in original/silent mode is stale and should not outlive
-  // the shortened picture after a speed edit.
-  const preserveExplicitBlankTail = previousBlankTail > 50
-    && !selectedAudioMatchesProjectDuration;
-  const explicitTail = preserveExplicitBlankTail ? previousBlankTail : 0;
-  const audioDuration = independentAudioMode
-    ? Math.max(previous.durationMs, next.audioSelection.selectedDurationMs)
-    : 0;
-  return Math.max(1_000, nextContentEnd + explicitTail, audioDuration);
-}
-
 export default function TimelineEditor({
   visible=true,
-  audioMode,
+  outputRatioLocked=false,
   project,
   initialUndoProject,
   initialUndoProjects = [],
@@ -178,12 +140,12 @@ export default function TimelineEditor({
   getPreviewTime,
   onClose,
   onProjectChange,
-  onDownloadSubtitles,
   onPreviewTimeChange,
   onInitialUndoConsumed,
   onRender,
+  onSaveWork,
+  cloudWork,
   renderLabel,
-  outputSettingsDisabled=false,
   activeConstraintSet,
   creativeIntent,
   confirmedBindings,
@@ -304,14 +266,14 @@ export default function TimelineEditor({
     return false;
   };
 
-  const commit = (next: EditorProject, record = true, action?: ConstraintCandidateActionV1, preserveDuration = false) => {
-    next = remapVideoCaptions(draftRef.current, next, action?.type === "SPLIT_CLIP" ? action.targetId : undefined);
+  const commit = (next: EditorProject, record = true, action?: ConstraintCandidateActionV1) => {
+    if (next.tracks !== draftRef.current.tracks || next.captions !== draftRef.current.captions) {
+      next = remapVideoCaptions(draftRef.current, next, action?.type === "SPLIT_CLIP" ? action.targetId : undefined);
+    }
     if (!allowManualCandidate(draftRef.current, next, action)) return false;
     const normalized = {
       ...next,
-      durationMs: preserveDuration ? next.durationMs : action?.type === "SET_CLIP_PLAYBACK_SPEED"
-        ? durationAfterSpeedChange(draftRef.current, next, audioMode)
-        : editorProjectDurationMs(next),
+      durationMs: editorProjectDurationMs(next),
       updatedAt: new Date().toISOString()
     };
     if (record) {
@@ -522,7 +484,7 @@ export default function TimelineEditor({
 
   const addLibraryAsset=(assetId:string)=>{
     try{
-      const owned=assets.filter(a=>a.preview).map(a=>({id:a.id,name:a.name,kind:a.kind,durationMs:Math.max(1,Math.round((a.duration??4)*1000)),...(a.mediaIdentity ? { mediaIdentity: a.mediaIdentity } : {})}));
+      const owned=assets.filter(a=>a.preview).map(a=>({id:a.id,name:a.name,kind:a.kind,durationMs:Math.max(1,Math.round((a.duration??4)*1000))}));
       const id=crypto.randomUUID(),next=appendOwnedVisualAsset(draftRef.current,owned,assetId,id);
       if(commit(next,true)){setSelection({kind:"clip",id});const c=next.tracks.flatMap(t=>t.clips).find(c=>c.id===id)!;seek(c.timelineStartMs,false);}
     }catch(error){onConstraintBlocked?.(error instanceof Error?error.message:"无法添加该素材。");}
@@ -530,7 +492,7 @@ export default function TimelineEditor({
 
   const replaceClip = (clipId: string, assetId: string) => {
     const asset = assets.find((item) => item.id === assetId);
-    if (!asset?.preview) return;
+    if (!asset) return;
     const next = cloneProject(draftRef.current);
     next.tracks.forEach((track) => {
       track.clips = track.clips.map((clip) => {
@@ -554,11 +516,7 @@ export default function TimelineEditor({
         };
       });
     });
-    const registry = new Map(next.assets.map(item => [item.id, item]));
-    registry.set(asset.id, { id: asset.id, name: asset.name, kind: asset.kind,
-      durationMs: Math.round((asset.duration ?? 4) * 1000),
-      ...(asset.mediaIdentity ? { mediaIdentity: asset.mediaIdentity } : {}) });
-    next.assets = [...registry.values()];
+    const registry=new Map(next.assets.map(a=>[a.id,a]));for(const item of assets)registry.set(item.id,{id:item.id,name:item.name,kind:item.kind,durationMs:Math.round((item.duration??4)*1000)});next.assets=[...registry.values()];
     commit(next, true, { type: "MATCH_ASSET_TO_SEGMENT", targetId: clipId, assetId });
   };
 
@@ -1482,7 +1440,7 @@ export default function TimelineEditor({
           <span className="editor-status-dot" />
           <div>
             <b>继续精剪</b>
-            <small>自动保存于 {new Date(savedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</small>
+            <small>{cloudWork ? "私有云端工程 · 手动保存" : "本地自动保存于 " + new Date(savedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</small>
           </div>
         </div>
         <div className="editor-toolbar">
@@ -1491,12 +1449,7 @@ export default function TimelineEditor({
           <button disabled={!selection || selection.kind === "overlay" || selection.kind === "secondary-audio"} onClick={splitSelection} type="button">✂ 分割</button>
           <button disabled={!canMergeCaption} onClick={mergeCaption} type="button">合并字幕</button>
           <button className="danger" disabled={!selection} onClick={deleteSelection} type="button">删除</button>
-          <button
-            aria-describedby={!draft.captions.length ? "timeline-srt-empty-hint" : undefined}
-            disabled={!draft.captions.length}
-            onClick={() => onDownloadSubtitles(draft.captions)}
-            type="button"
-          >下载 SRT</button>
+          {onSaveWork && <button onClick={onSaveWork} type="button">保存作品</button>}
           <button className="render-button" onClick={onRender} type="button">{renderLabel}</button>
           <button aria-label="关闭编辑器" className="close-editor" onClick={onClose} type="button">×</button>
         </div>
@@ -1514,7 +1467,6 @@ export default function TimelineEditor({
               <button
                 aria-label={(allClips.some(c=>c.assetId===asset.id)?"选择素材 ":"添加到时间线 ")+asset.name}
                 className={selectedClip?.assetId === asset.id ? "selected" : ""}
-                disabled={!asset.preview && !allClips.some(clip => clip.assetId === asset.id)}
                 key={asset.id}
                 onClick={() => {
                   const clip = allClips.find((item) => item.assetId === asset.id);
@@ -1531,7 +1483,7 @@ export default function TimelineEditor({
                     ? <img alt="" src={asset.preview} />
                     : asset.kind === "视频" ? "▶" : "▧"}
                 </span>
-                <span><b>{asset.name}</b><small>{allClips.some(c=>c.assetId===asset.id)?"已在时间线":asset.preview?"未加入，点击添加":"未加入时间线"}，{asset.preview ? "本地文件已关联" : "本地文件待关联"}</small></span>
+                <span><b>{asset.name}</b><small>{allClips.some(c=>c.assetId===asset.id)?"已在时间线":"未加入，点击添加"}，{asset.duration ? formatTimeMs(asset.duration * 1000) : "图片"}</small></span>
               </button>
             ))}
           </div>
@@ -1589,7 +1541,7 @@ export default function TimelineEditor({
         </aside>
 
         <div className="editor-preview-column">
-          <div className={`editor-canvas editor-ratio-${draft.ratio.replace(":", "")}`} ref={canvasRef} style={{aspectRatio: `${outputCanvasSize(draft.ratio).width} / ${outputCanvasSize(draft.ratio).height}`,width:`min(100%, ${Math.min(900,480*outputCanvasSize(draft.ratio).width/outputCanvasSize(draft.ratio).height)}px)`,height:"auto",maxHeight:"none"}}>
+          <div className={`editor-canvas editor-ratio-${draft.ratio.replace(":", "")}`} ref={canvasRef}>
             {activeAsset?.preview ? (
               activeAsset.kind === "视频" ? (
                 <video
@@ -1621,9 +1573,9 @@ export default function TimelineEditor({
                 <b>{activeClip ? "本地素材等待重新关联" : "移动播放头预览画面"}</b>
               </div>
             )}
-            {draft.ratio === "9:16" && (
-              <div className="vertical-safe-area"><span>9:16 安全区域</span></div>
-            )}
+            <div className={draft.ratio === "9:16" ? "editor-safe-area vertical-safe-area" : "editor-safe-area"}>
+              <span>{isOutputAspectRatio(draft.ratio) ? draft.ratio : "16:9"} 安全区域</span>
+            </div>
             <div className="editor-overlay-layer">
               {activeOverlays.map((overlay) => (
                 <div
@@ -1669,6 +1621,13 @@ export default function TimelineEditor({
               <b>{activeRate.toFixed(2)}×</b>
             </div>
           </div>
+          <label>精剪画幅 <select value={isOutputAspectRatio(draft.ratio) ? draft.ratio : "16:9"} disabled={outputRatioLocked}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (isOutputAspectRatio(value) && value !== draftRef.current.ratio) commit({ ...draftRef.current, ratio: value });
+            }}>
+            {OUTPUT_ASPECT_RATIOS.map((value) => <option key={value} value={value}>{value}</option>)}
+          </select> <small>{outputCanvasSize(draft.ratio).width}×{outputCanvasSize(draft.ratio).height}</small></label>
           <div className="editor-player-controls">
             <button onClick={togglePlayback} type="button">{playing ? "Ⅱ" : "▶"}</button>
             <input
@@ -1684,7 +1643,7 @@ export default function TimelineEditor({
           </div>
         </div>
 
-        <aside className="editor-properties"><OutputCanvasSettings disabled={outputSettingsDisabled} ratio={draft.ratio} fit={new Set(draft.tracks.flatMap(t=>t.clips).map(c=>c.transform.fit)).size===1?draft.tracks.flatMap(t=>t.clips)[0]?.transform.fit??"mixed":"mixed"} onChange={(ratio,fit)=>{try{if(!commit(changeOutputCanvas(draft,ratio,fit,Boolean(activeConstraintSet)),true,undefined,true))throw Error("画面调整受到保护约束限制，请核对保护范围。");}catch(e){onConstraintBlocked?.((e as Error).message);throw e;}}}/>
+        <aside className="editor-properties">
           <div className="editor-pane-title">
             <b>属性</b>
             <span>{selectedSecondaryAudio ? "辅助音频" : selectedOverlay ? "叠加层" : selectedClip ? "素材片段" : selectedCaption ? "字幕" : "未选择"}</span>
@@ -1786,7 +1745,7 @@ export default function TimelineEditor({
               <label>
                 <span>替换素材</span>
                 <select onChange={(event) => replaceClip(selectedClip.id, event.target.value)} value={selectedClip.assetId}>
-                  {assets.map((asset) => <option key={asset.id} value={asset.id} disabled={!asset.preview}>{asset.name}</option>)}
+                  {assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
                 </select>
               </label>
               <div className="property-grid">
@@ -1901,12 +1860,6 @@ export default function TimelineEditor({
                     ＋ 添加速度点
                   </button>
                   <small>拖动开始/结束手柄或修改时间线边界时，会保留素材入点与出点并自动拟合视频速度。片段原声随画面变速；独立音频和字幕保持原来的速度。</small>
-                  {(audioMode === "original" || audioMode === "mix")
-                    && videoVolume > 0
-                    && normalizeSpeedCurve(selectedClip.speedCurve).some((point) => point.rate < 0.5)
-                    && <small className="speed-export-limit" role="status">
-                      当前曲线包含低于 0.5× 的区间；原声导出仅验证 0.5×–4×，此曲线会被安全拒绝，不会静音或截断人声。
-                    </small>}
                 </section>
               )}
             </div>
@@ -1923,7 +1876,6 @@ export default function TimelineEditor({
       <div className="timeline-dock">
         <div className="timeline-tools">
           <b>多轨时间线</b>
-          {!draft.captions.length && <small id="timeline-srt-empty-hint">暂无字幕可下载</small>}
           <label><span>缩放</span><input max="160" min="24" onChange={(event) => setZoom(Number(event.target.value))} type="range" value={zoom} /></label>
           <button
             className={snapping ? "selected" : ""}
@@ -1994,15 +1946,15 @@ export default function TimelineEditor({
               })}
             </div>
             <div className="timeline-track audio-track">
-              <div
+              {draft.audioSelection.selectedDurationMs > 0 && <div
                 className="timeline-audio-block"
                 style={{
                   left: 0,
                   width: Math.max(4, (draft.audioSelection.selectedDurationMs / 1000) * zoom)
                 }}
               >
-                <span>主音频，{formatTimeMs(draft.audioSelection.sourceInMs)} → {formatTimeMs(draft.audioSelection.sourceOutMs)}</span>
-              </div>
+                <span>{draft.primarySongAssetId ? "独立歌曲" : "主音频"}，{formatTimeMs(draft.audioSelection.sourceInMs)} → {formatTimeMs(draft.audioSelection.sourceOutMs)}</span>
+              </div>}
             </div>
             {(["video", "broll"] as const).map((trackType) => {
               const clips = draft.tracks

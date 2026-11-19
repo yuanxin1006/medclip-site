@@ -1,3 +1,5 @@
+import type { SemanticReorderEvidence } from "./editor-semantic-reorder.ts";
+import type { ConfirmedVisualSplit } from "./editor-confirmed-visual-split.ts";
 import { cloneProject, type EditorProject, type TimelineCaption, type TimelineClip } from "./editor-core.ts";
 import {
   buildMultimodalCandidateTable,
@@ -19,6 +21,7 @@ import {
 } from "./editor-narrative-action-compiler.ts";
 import { createEditorProjectFingerprint, createPlanEvidence, type PlanEvidence } from "./editor-plan-evidence.ts";
 import type { VideoSemanticAnalysis, VideoSemanticSegment } from "./editor-video-semantic.ts";
+import { currentVisualBoundaryEvidence, type VisualBoundaryEvidence } from "./editor-visual-boundary-evidence.ts";
 import type { AudioRhythmAnalysis } from "./editor-audio-rhythm.ts";
 import {
   isProposalConstraintContextCurrentV1,
@@ -50,6 +53,10 @@ export type CaptionConceptInput = Readonly<{ captionId: string; concepts: readon
 export type EditorProposalInput = Readonly<{
   project: EditorProject;
   videoAnalyses: readonly VideoSemanticAnalysis[];
+  visualReview?: Readonly<{
+    revisions: ReadonlyMap<string, string>;
+    evidenceByAsset: ReadonlyMap<string, VisualBoundaryEvidence>;
+  }>;
   captionConcepts: readonly CaptionConceptInput[];
   captionScopeIds?: readonly string[];
   rhythm?: AudioRhythmAnalysis;
@@ -178,6 +185,8 @@ export type EditorProposalBundle = Readonly<{
   constraintSet?: ConstraintSetV1;
   sessionDecisionLedger?: SessionDecisionLedgerV1;
   safeNoChangeOutcome?: EditorSafeNoChangeOutcomeV1;
+  confirmedVisualSplit?: ConfirmedVisualSplit;
+  semanticReorder?: SemanticReorderEvidence;
 }>;
 
 export type EditorProposalGenerationResult =
@@ -235,22 +244,29 @@ function usableCaption(caption: TimelineCaption, durationMs: number): boolean {
     && caption.startMs >= 0 && caption.endMs > caption.startMs && caption.endMs <= durationMs;
 }
 
-function buildAssets(project: EditorProject, analyses: readonly VideoSemanticAnalysis[]): {
+function buildAssets(project: EditorProject, analyses: readonly VideoSemanticAnalysis[], visualReview?: EditorProposalInput["visualReview"]): {
   assets: readonly MatchingAssetCandidate[];
   semanticEvidence: readonly VideoSemanticSegment[];
 } {
   const byAsset = new Map(analyses.map((analysis) => [analysis.assetId, analysis]));
   const missing = project.assets.filter((asset) => !byAsset.has(asset.id)).map((asset) => asset.id);
-  if (missing.length) {
+  if (missing.length && !visualReview) {
     fail("MISSING_VIDEO_EVIDENCE", "部分素材尚无当前会话的视频语义证据。", { assetIds: Object.freeze(missing) });
   }
-  const mismatched = project.assets.filter((asset) => byAsset.get(asset.id)?.assetDurationMs !== asset.durationMs).map((asset) => asset.id);
+  const mismatched = project.assets.filter((asset) => byAsset.has(asset.id) && byAsset.get(asset.id)?.assetDurationMs !== asset.durationMs).map((asset) => asset.id);
   if (mismatched.length) {
     fail("MISSING_VIDEO_EVIDENCE", "素材语义证据与当前素材时长不一致，请重新分析。", { assetIds: Object.freeze(mismatched) });
   }
   const assets = project.assets.map((asset) => {
-    const analysis = byAsset.get(asset.id)!;
-    return Object.freeze({ assetId: asset.id, sourceDurationMs: asset.durationMs, semanticSegments: analysis.segments });
+    const analysis = byAsset.get(asset.id);
+    const evidence = visualReview && currentVisualBoundaryEvidence(visualReview.evidenceByAsset.get(asset.id), {
+      assetId: asset.id, durationMs: asset.durationMs, revision: visualReview.revisions.get(asset.id) ?? null,
+    });
+    // The local visual path accepts semantic support only from the same live analysis session.
+    const semanticSegments = analysis && (!visualReview || evidence?.clip.status === "available"
+      && evidence.clip.analysisVersion === analysis.analysisVersion) ? analysis.segments : Object.freeze([]);
+    return Object.freeze({ assetId: asset.id, sourceDurationMs: asset.durationMs, semanticSegments,
+      ...(evidence ? { visualBoundaryEvidence: evidence } : {}) });
   });
   return {
     assets: Object.freeze(assets),
@@ -663,7 +679,7 @@ export function generateEditorProposal(input: EditorProposalInput): EditorPropos
       : buildIntervals(trustedProject, input.captionConcepts,input.captionScopeIds);
     const { assets, semanticEvidence } = compileAsSafeNoChange
       ? { assets: Object.freeze([]), semanticEvidence: Object.freeze([]) }
-      : buildAssets(trustedProject, input.videoAnalyses);
+      : buildAssets(trustedProject, input.videoAnalyses, input.visualReview);
     if (!compileAsSafeNoChange) {
       diagnosticStage = "SEED_SLOT_BUILD";
       emitEditorProposalStageDiagnosticV1(diagnosticStage, "ENTERED");
@@ -697,7 +713,9 @@ export function generateEditorProposal(input: EditorProposalInput): EditorPropos
       );
     const rankedCandidateSets = candidateAudit.rankedCandidateSets;
     const unresolved = rankedCandidateSets.filter((set) => !set.selectedAssetId);
-    if (unresolved.length && !compileAsSafeNoChange) {
+    const visualReviewOnly = Boolean(input.visualReview && unresolved.length && !compileAsSafeNoChange
+      && candidateAudit.blockedCandidateCount === 0);
+    if (unresolved.length && !compileAsSafeNoChange && !visualReviewOnly) {
       if (candidateAudit.blockedCandidateCount > 0) {
         fail("COMPILATION_REJECTED", "All proposed mutations were blocked by active hard constraints; safe no-change was not proven.", {
           intervalIds: Object.freeze(unresolved.map((set) => set.intervalId)),
@@ -708,10 +726,15 @@ export function generateEditorProposal(input: EditorProposalInput): EditorPropos
         intervalIds: Object.freeze(unresolved.map((set) => set.intervalId)),
       });
     }
+    const planningSets: readonly RankedCandidateSet[] = input.visualReview ? rankedCandidateSets.map((set) => {
+      if (visualReviewOnly) return { intervalId: set.intervalId, candidates: [], confidence: 0, rejectionReason: "NO_VALID_CANDIDATE" };
+      return { ...set, candidates: set.candidates.filter((candidate) => candidate.supportingSegmentIds.length > 0)
+        .map(({ visualBoundaryEvidence: _reviewEvidence, ...semanticMatch }) => semanticMatch) };
+    }) : rankedCandidateSets;
     const narrativePlan = compileAsSafeNoChange
       ? emptySafeNoChangeNarrativePlan()
-      : planNarrativeSequence({ intervals, rankedCandidateSets, semanticEvidence });
-    if (narrativePlan.unresolvedIntervalIds.length) {
+      : planNarrativeSequence({ intervals, rankedCandidateSets: planningSets, semanticEvidence });
+    if (narrativePlan.unresolvedIntervalIds.length && !visualReviewOnly) {
       fail("UNRESOLVED_INTERVAL", "叙事规划仍包含未解决区间。", { intervalIds: narrativePlan.unresolvedIntervalIds });
     }
     diagnosticStage = "COMPILER";
@@ -730,7 +753,9 @@ export function generateEditorProposal(input: EditorProposalInput): EditorPropos
       } } : {}),
       ...(input.sessionDecisionLedger ? { rejectedOperationTuples: input.sessionDecisionLedger.rejectedProposalOperationTuples } : {}),
     });
-    if (compiledPlan.status !== "VALIDATED") {
+    if (compiledPlan.status !== "VALIDATED" && !(visualReviewOnly
+      && compiledPlan.canonicalPlan.actions.length === 0
+      && compiledPlan.intervalActionMap.every((link) => link.status === "UNRESOLVED"))) {
       const sourceRangeIds = compiledPlan.errors.filter((issue) => issue.code === "SOURCE_RANGE_PLACEMENT_LIMITATION").flatMap((issue) => issue.intervalId ? [issue.intervalId] : []);
       fail(sourceRangeIds.length ? "SOURCE_RANGE_UNSUPPORTED" : "COMPILATION_REJECTED",
         sourceRangeIds.length ? "建议需要当前编译器尚不支持的非零源片段定位。" : "建议未通过规范动作编译。",

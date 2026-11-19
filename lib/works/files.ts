@@ -1,4 +1,5 @@
 import type { WorkAssetType } from "./types";
+import { loadExportMedia } from "../../app/editor-export-media.ts";
 
 const MEBIBYTE = 1024 * 1024;
 export const MAX_WORK_ASSETS = 9;
@@ -128,7 +129,11 @@ export async function readWorkMediaDurationSeconds(file: File, assetType: WorkAs
     const media = document.createElement(assetType);
     const url = URL.createObjectURL(file);
     let timeoutId: number | undefined;
+    let finished = false;
+    let input: { dispose(): void } | undefined;
     const settle = createSettledCleanup(() => {
+      finished = true;
+      input?.dispose();
       if (timeoutId !== undefined) window.clearTimeout(timeoutId);
       media.onloadedmetadata = null;
       media.onerror = null;
@@ -141,14 +146,30 @@ export async function readWorkMediaDurationSeconds(file: File, assetType: WorkAs
       reject(new WorkFileError(`无法在限定时间内读取 ${file.name} 的媒体时长。`));
     }, 15000);
     media.preload = "metadata";
-    media.onloadedmetadata = () => {
-      const duration = media.duration;
-      if (!settle()) return;
-      if (!Number.isFinite(duration) || duration <= 0) {
-        reject(new WorkFileError(`${file.name} 没有有效的媒体时长。`));
-        return;
+    media.onloadedmetadata = async () => {
+      try {
+        let duration = media.duration;
+        if (duration === Infinity && assetType === "video"
+          && (file.type === "video/webm" || file.name.toLowerCase().endsWith(".webm"))) {
+          // MediaRecorder's seekable local Blob may omit the WebM Duration
+          // element. Read its actual packet timestamps instead of guessing
+          // from file size or accepting an unknown duration.
+          const library = await loadExportMedia();
+          if (finished) return;
+          const demuxer = new library.Input({ source: new library.BlobSource(file), formats: library.ALL_FORMATS });
+          input = demuxer;
+          duration = await demuxer.computeDuration();
+        }
+        if (!settle()) return;
+        if (!Number.isFinite(duration) || duration <= 0) {
+          reject(new WorkFileError(`${file.name} 没有有效的媒体时长。`));
+          return;
+        }
+        resolve(Math.max(1, Math.round(duration)));
+      } catch {
+        if (!settle()) return;
+        reject(new WorkFileError(`${file.name} 没有可验证的媒体时长。`));
       }
-      resolve(Math.max(1, Math.round(duration)));
     };
     media.onerror = () => {
       if (!settle()) return;

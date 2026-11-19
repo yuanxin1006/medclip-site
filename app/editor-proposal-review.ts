@@ -1,3 +1,5 @@
+import { previewSemanticReorder } from "./editor-semantic-reorder.ts";
+import { confirmedSplitAction } from "./editor-confirmed-visual-split.ts";
 import { cloneProject, type EditorProject, type TimelineClip } from "./editor-core.ts";
 import { parseAIEditingPlan, type EditorAIPlanAction } from "./editor-ai-requirements.ts";
 import { candidateClearsMatchingThresholds, type CandidateMatchScore } from "./editor-multimodal-matching.ts";
@@ -44,6 +46,7 @@ export type HumanReviewEntry = Readonly<{
   status: HumanReviewEntryStatus;
   provenance?: "USER_ACCEPTED" | "USER_REJECTED" | "USER_MODIFIED";
   selectedAssetId?: string;
+  splitSourceMs?: number;
 }>;
 
 export type HumanReviewState = Readonly<{
@@ -57,6 +60,7 @@ export type HumanReviewDecision = Readonly<{
   proposalEntryId: string;
   decision: "ACCEPT" | "REJECT" | "MODIFY";
   selectedAssetId?: string;
+  splitSourceMs?: number;
 }>;
 
 export type ReviewAlternative = Readonly<{
@@ -151,7 +155,9 @@ function validateReviewState(proposal: EditorProposalBundle, review: HumanReview
     const source = proposal.proposalEntries[index];
     if (entry.proposalEntryId !== proposalIds[index] || entry.intervalId !== source.intervalId) fail("PROPOSAL_MISMATCH", "审核条目顺序或区间不匹配。");
     if (!["PENDING", "ACCEPTED", "REJECTED", "MODIFIED"].includes(entry.status)) fail("INVALID_DECISION", "审核状态无效。");
-    if (entry.status === "MODIFIED" && (!entry.selectedAssetId || entry.provenance !== "USER_MODIFIED")) fail("INVALID_DECISION", "修改决定缺少可信素材或来源。");
+    if (entry.status === "MODIFIED" && (entry.provenance !== "USER_MODIFIED" || (proposal.confirmedVisualSplit
+      ? !Number.isSafeInteger(entry.splitSourceMs) || entry.selectedAssetId !== undefined
+      : !entry.selectedAssetId || entry.splitSourceMs !== undefined))) fail("INVALID_DECISION", "修改决定缺少可信素材或来源。");
     if (entry.status === "ACCEPTED" && entry.provenance !== "USER_ACCEPTED") fail("INVALID_DECISION", "接受决定缺少用户来源。");
     if (entry.status === "REJECTED" && entry.provenance !== "USER_REJECTED") fail("INVALID_DECISION", "拒绝决定缺少用户来源。");
     if (entry.status === "PENDING" && (entry.provenance !== undefined || entry.selectedAssetId !== undefined)) fail("INVALID_DECISION", "待审核条目不能包含决定证据。");
@@ -182,6 +188,11 @@ function sourceEntry(proposal: EditorProposalBundle, proposalEntryId: string) {
   return proposal.proposalEntries.find((entry) => entry.proposalEntryId === proposalEntryId);
 }
 
+function isUnresolvedVisualEntry(proposal: EditorProposalBundle, proposalEntryId: string): boolean {
+  const entry = proposal.planEvidence.entries.find((row) => row.proposalEntryId === proposalEntryId);
+  return entry?.status === "UNRESOLVED" && Boolean(entry.visualBoundaryAssetIds?.length);
+}
+
 function candidateIsSafe(candidate: CandidateMatchScore, projectAssetIds: ReadonlySet<string>): boolean {
   return projectAssetIds.has(candidate.assetId)
     && candidateClearsMatchingThresholds(candidate)
@@ -195,6 +206,8 @@ export function safeModificationCandidates(
 ): readonly ReviewAlternative[] {
   const entry = sourceEntry(proposal, proposalEntryId);
   if (!entry) fail("ENTRY_NOT_FOUND", "找不到要修改的建议条目。");
+  if (isUnresolvedVisualEntry(proposal, proposalEntryId)) return Object.freeze([]);
+  if (proposal.confirmedVisualSplit || proposal.semanticReorder) return Object.freeze([]);
   const ranked = rankedSetFor(proposal, entry.intervalId);
   if (!ranked) fail("PROPOSAL_MISMATCH", "建议条目缺少原始候选证据。");
   const assets = new Map(currentProject.assets.map((asset) => [asset.id, asset]));
@@ -234,6 +247,13 @@ export function reviewProposalEntry(
   if (["EXECUTED", "EXECUTION_FAILED"].includes(review.lifecycle)) fail("REVIEW_FINALIZED", "已完成执行的审核不能再次修改。");
   const target = sourceEntry(proposal, decision.proposalEntryId);
   if (!target) fail("ENTRY_NOT_FOUND", "找不到要审核的建议条目。");
+  if (decision.decision !== "REJECT" && isUnresolvedVisualEntry(proposal, decision.proposalEntryId)) {
+    fail("INVALID_DECISION", "视觉证据尚不足以生成可执行建议。");
+  }
+  if (proposal.confirmedVisualSplit || proposal.semanticReorder) assertCurrentProposal(proposal, currentProject);
+  if (decision.splitSourceMs !== undefined && (decision.decision !== "MODIFY" || !proposal.confirmedVisualSplit)) {
+    fail("INVALID_DECISION", "该审核决定不接受分割位置。");
+  }
   let replacement: HumanReviewEntry;
   if (decision.decision === "ACCEPT") {
     if (decision.selectedAssetId !== undefined) fail("INVALID_DECISION", "接受决定不能替换素材。");
@@ -241,6 +261,10 @@ export function reviewProposalEntry(
   } else if (decision.decision === "REJECT") {
     if (decision.selectedAssetId !== undefined) fail("INVALID_DECISION", "拒绝决定不能替换素材。");
     replacement = freezeEntry({ proposalEntryId: target.proposalEntryId, intervalId: target.intervalId, status: "REJECTED", provenance: "USER_REJECTED" });
+  } else if (decision.decision === "MODIFY" && proposal.confirmedVisualSplit) {
+    if (!Number.isSafeInteger(decision.splitSourceMs) || decision.selectedAssetId !== undefined) fail("INVALID_DECISION", "请填写已确认的源分割位置。");
+    replacement = freezeEntry({ proposalEntryId: target.proposalEntryId, intervalId: target.intervalId,
+      status: "MODIFIED", provenance: "USER_MODIFIED", splitSourceMs: decision.splitSourceMs });
   } else if (decision.decision === "MODIFY") {
     const alternatives = safeModificationCandidates(proposal, target.proposalEntryId, currentProject);
     if (!decision.selectedAssetId || !alternatives.some((candidate) => candidate.assetId === decision.selectedAssetId)) {
@@ -354,6 +378,7 @@ function modifiedAction(
   const targetId = base?.targetId ?? evidenceEntry?.currentProposed?.targetClipId;
   const target = targetId ? clipMap(currentProject).get(targetId) : undefined;
   if (!targetId || !target) fail("UNKNOWN_TARGET", "审核动作的目标片段已不存在。");
+  if (proposal.confirmedVisualSplit) return confirmedSplitAction(currentProject, proposal.confirmedVisualSplit, targetId, reviewEntry.splitSourceMs!);
   return {
     type: "MATCH_ASSET_TO_SEGMENT",
     targetId,
@@ -368,6 +393,7 @@ export function buildReviewedProposalPlan(
   proposal: EditorProposalBundle,
   review: HumanReviewState,
   currentProject: EditorProject,
+  visualRevisions?: ReadonlyMap<string, string>,
 ): ReviewedCompiledPlan {
   validateReviewState(proposal, review);
   if (review.lifecycle === "EXECUTED" || review.lifecycle === "EXECUTION_FAILED") {
@@ -384,13 +410,22 @@ export function buildReviewedProposalPlan(
     const proposalEntry = sourceEntry(proposal, reviewEntry.proposalEntryId)!;
     const sourceLink = originalLink(proposal, reviewEntry.intervalId);
     const aiAction = originalAction(proposal, reviewEntry.proposalEntryId);
+    if (proposal.semanticReorder && reviewEntry.status === "ACCEPTED" && review.entries.some((entry) => entry.status === "REJECTED")) {
+      reviewedEntries.push(Object.freeze({ proposalEntryId: reviewEntry.proposalEntryId, intervalId: reviewEntry.intervalId, decision: "ACCEPTED" }));
+      return;
+    }
     if (reviewEntry.status === "REJECTED") {
       reviewedEntries.push(Object.freeze({ proposalEntryId: reviewEntry.proposalEntryId, intervalId: reviewEntry.intervalId, decision: "REJECTED", ...(proposalEntry.actionIndex === undefined ? {} : { originalActionIndex: proposalEntry.actionIndex }), ...(proposalEntry.selectedAssetId ? { originalAssetId: proposalEntry.selectedAssetId } : {}) }));
       return;
     }
+    if (isUnresolvedVisualEntry(proposal, reviewEntry.proposalEntryId)) {
+      fail("INVALID_DECISION", "未解决的视觉建议不能进入执行计划。");
+    }
     let action: EditorAIPlanAction | undefined;
     if (reviewEntry.status === "ACCEPTED") {
       action = aiAction ? { ...aiAction } : undefined;
+    } else if (reviewEntry.status === "MODIFIED" && proposal.confirmedVisualSplit) {
+      action = modifiedAction(proposal, reviewEntry, currentProject);
     } else if (reviewEntry.status === "MODIFIED") {
       const alternatives = safeModificationCandidates(proposal, reviewEntry.proposalEntryId, currentProject);
       if (!reviewEntry.selectedAssetId || !alternatives.some((candidate) => candidate.assetId === reviewEntry.selectedAssetId)) fail("INVALID_ALTERNATIVE", "所选替代素材已不再满足可信候选条件。");
@@ -402,8 +437,35 @@ export function buildReviewedProposalPlan(
       reviewedEntries.push(Object.freeze({ proposalEntryId: reviewEntry.proposalEntryId, intervalId: reviewEntry.intervalId, decision: reviewEntry.status, ...(proposalEntry.selectedAssetId ? { originalAssetId: proposalEntry.selectedAssetId, selectedAssetId: proposalEntry.selectedAssetId } : {}) }));
       return;
     }
-    if (!currentClips.has(action.targetId)) fail("UNKNOWN_TARGET", "审核动作引用了不存在的目标片段。");
-    if (!action.assetId || !currentAssets.has(action.assetId)) fail("UNKNOWN_ASSET", "审核动作引用了不存在的可信素材。");
+    const assembly = proposal.semanticReorder?.assembly;
+    if (!assembly && !currentClips.has(action.targetId)) fail("UNKNOWN_TARGET", "审核动作引用了不存在的目标片段。");
+    const split = proposal.confirmedVisualSplit;
+    if (assembly) {
+      if (!aiAction || reviewEntry.status !== "ACCEPTED") fail("INVALID_DECISION", "请重新生成并审核修改后的时间线方案。");
+    } else if (split) {
+      const expected = confirmedSplitAction(currentProject, split, action.targetId, split.ranges[0].endMs);
+      if (action.type !== expected.type || action.splitAtSeconds !== expected.splitAtSeconds) fail("INVALID_DECISION", "分割位置与已核定范围不一致。");
+    } else if (proposal.semanticReorder) {
+      const order = proposal.semanticReorder.matches.map(({ video }) => video.assetId);
+      const index = order.indexOf(currentClips.get(action.targetId)?.assetId ?? "");
+      if (index < 0 || index >= order.length - 1 || currentClips.get(action.referenceId ?? "")?.assetId !== order[index + 1]) {
+        fail("INVALID_DECISION", "排序候选与当前素材证据不一致。");
+      }
+      previewSemanticReorder(currentProject, action, !!proposal.semanticReorder.song);
+    } else if (!action.assetId || !currentAssets.has(action.assetId)) fail("UNKNOWN_ASSET", "审核动作引用了不存在的可信素材。");
+    if (!split && action.assetId && proposal.planEvidence.visualBoundaryEvidence) {
+      const evidence = proposal.planEvidence.visualBoundaryEvidence.find((row) => row.assetId === action.assetId);
+      if (!evidence?.assetRevision || evidence.assetRevision !== visualRevisions?.get(action.assetId)) {
+        fail("STALE_PROPOSAL", "视觉证据对应的素材版本已变化，请重新分析并审核。");
+      }
+      const match = rankedSetFor(proposal, reviewEntry.intervalId)?.candidates.find((row) => row.assetId === action.assetId);
+      const clip = currentClips.get(action.targetId)!;
+      if (!match?.supportingSegmentIds.length || !candidateIsSafe(match, currentAssets)
+        || action.type !== "MATCH_ASSET_TO_SEGMENT"
+        || action.startSeconds !== clip.timelineStartMs / 1_000 || action.endSeconds !== clip.timelineEndMs / 1_000) {
+        fail("INVALID_DECISION", "画面边界只能供核对。可执行建议需要独立的素材匹配和原有时间线范围。");
+      }
+    }
     assertReviewActionAllowed(proposal, currentProject, action);
     const reviewedActionIndex = actions.length;
     actions.push(action);
@@ -411,11 +473,11 @@ export function buildReviewedProposalPlan(
       intervalId: reviewEntry.intervalId,
       narrativePlanIndex: sourceLink?.narrativePlanIndex ?? proposal.matchingIntervals.findIndex((interval) => interval.id === reviewEntry.intervalId),
       status: "COMPILED",
-      selectedAssetId: action.assetId,
+      ...(action.assetId ? { selectedAssetId: action.assetId } : {}),
       targetClipId: action.targetId,
       actionIndex: reviewedActionIndex,
-      actionType: "MATCH_ASSET_TO_SEGMENT",
-      supportingSegmentIds: reviewEntry.status === "MODIFIED"
+      actionType: sourceLink?.actionType ?? "MATCH_ASSET_TO_SEGMENT",
+      supportingSegmentIds: reviewEntry.status === "MODIFIED" && !split
         ? rankedSetFor(proposal, reviewEntry.intervalId)!.candidates.find((candidate) => candidate.assetId === action!.assetId)!.supportingSegmentIds
         : sourceLink?.supportingSegmentIds ?? Object.freeze([]),
       ...(sourceLink?.matchingEvidenceReference ? { matchingEvidenceReference: sourceLink.matchingEvidenceReference } : {}),
@@ -432,7 +494,10 @@ export function buildReviewedProposalPlan(
       action: Object.freeze({ ...action }),
     }));
   });
-  if (new Set(actions.map((action) => action.targetId)).size !== actions.length) fail("DUPLICATE_TARGET", "审核后的动作包含重复目标。");
+  const isAssembly = !!proposal.semanticReorder?.assembly;
+  if (new Set(actions.map((action) => isAssembly ? action.type + ":" + action.targetId : action.targetId)).size !== actions.length) {
+    fail("DUPLICATE_TARGET", "审核后的动作包含重复目标。");
+  }
   if (new Set(actions.map((action) => stable(action))).size !== actions.length) fail("DUPLICATE_ACTION", "审核后的动作包含重复操作。");
   const canonicalPlan = parseAIEditingPlan({
     summary: `Human-reviewed proposal ${proposal.proposalId}: ${actions.length} approved action(s).`,
@@ -442,7 +507,7 @@ export function buildReviewedProposalPlan(
   });
   const compiledPlan: CompiledNarrativeActionPlan = Object.freeze({
     schemaVersion: 1,
-    mode: "INITIAL_PLAN",
+    mode: proposal.compiledPlan.mode,
     status: "VALIDATED",
     sourceNarrativeReference: proposal.compiledPlan.sourceNarrativeReference,
     canonicalPlan: Object.freeze({ ...canonicalPlan, actions: Object.freeze(canonicalPlan.actions.map((action) => Object.freeze(action))) }) as unknown as CompiledNarrativeActionPlan["canonicalPlan"],
@@ -498,7 +563,11 @@ function reviewEvidence(
       provenance: decision.provenance!,
       ...(base.selectedAssetId ? { originalAssetId: base.selectedAssetId } : {}),
       ...(decision.status === "MODIFIED" && decision.selectedAssetId ? { selectedAssetId: decision.selectedAssetId } : {}),
+      ...(decision.status === "MODIFIED" && decision.splitSourceMs !== undefined ? { splitSourceMs: decision.splitSourceMs } : {}),
     });
+    if (isUnresolvedVisualEntry(proposal, base.proposalEntryId)) {
+      return Object.freeze({ ...base, humanReview, executionDisposition: "NOT_EXECUTED_USER_REJECTED" });
+    }
     const status: PlanEvidenceEntry["status"] = decision.status === "REJECTED" || !action ? "NOT_EXECUTED"
       : run?.status === "APPLIED" ? "APPLIED"
         : run?.status === "NO_OP" ? "NO_OP"
@@ -510,8 +579,8 @@ function reviewEvidence(
     const reviewedExplanation = decision.status === "REJECTED"
       ? `${proposalExplanation} 用户已拒绝，未执行。`
       : decision.status === "MODIFIED"
-        ? `${proposalExplanation} 用户已选择可信替代素材。`
-        : `${proposalExplanation} 用户已接受。`;
+        ? `${proposalExplanation} ${proposal.confirmedVisualSplit ? "用户已重新确认分割位置。" : "用户已选择可信替代素材。"}`
+        : `${proposalExplanation} 用户已接受。${proposal.semanticReorder && !action ? "本批存在拒绝项，未执行时间线方案。" : ""}`;
     return Object.freeze({
       ...base,
       humanReview,
@@ -610,10 +679,12 @@ export function executeReviewedProposal(
     review: HumanReviewState;
     currentProject: EditorProject;
     executionUpdatedAt: string;
+    visualRevisions?: ReadonlyMap<string, string>;
+    currentAssemblyAssetIds?: readonly string[];
   }>,
   dependencies: ReviewedExecutionDependencies = {},
 ): ReviewedProposalExecution {
-  const reviewedPlan = buildReviewedProposalPlan(input.proposal, input.review, input.currentProject);
+  const reviewedPlan = buildReviewedProposalPlan(input.proposal, input.review, input.currentProject, input.visualRevisions);
   const sessionDecisionLedger = decisionLedgerAfterReview(input.proposal, input.review);
   if (reviewedPlan.status === "REVIEWED_NO_ACTIONS") {
     const reviewState = completedReview(input.review, "REVIEWED_NO_ACTIONS");
@@ -630,7 +701,12 @@ export function executeReviewedProposal(
   const execution = executePlan({
     preExecutionProject: input.currentProject,
     compiledPlan: reviewedPlan.compiledPlan,
-    ownedAssetIds: input.currentProject.assets.map((asset) => asset.id),
+    ownedAssetIds: input.proposal.semanticReorder?.assembly ? input.currentAssemblyAssetIds ?? [] : input.currentProject.assets.map((asset) => asset.id),
+    ...(input.proposal.semanticReorder?.assembly ? { timelineAssembly: input.proposal.semanticReorder.assembly.bindings } : {}),
+    ...(input.proposal.semanticReorder?.song ? { songTiming: { durationMs: input.proposal.semanticReorder.song.durationMs, timing: input.proposal.semanticReorder.song.timing, ...(input.proposal.semanticReorder.song.digest ? { digest: input.proposal.semanticReorder.song.digest } : {}),
+      ...(input.proposal.semanticReorder.song.range ? { range: input.proposal.semanticReorder.song.range } : {}),
+      ...(input.proposal.semanticReorder.song.playbackRate ? { playbackRate: input.proposal.semanticReorder.song.playbackRate } : {}),
+      ...(input.proposal.semanticReorder.song.partial ? { partial: true } : {}) } } : {}),
     expectedProjectId: input.currentProject.id,
     expectedProjectUpdatedAt: input.currentProject.updatedAt,
     executionUpdatedAt: input.executionUpdatedAt,

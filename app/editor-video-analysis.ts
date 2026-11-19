@@ -58,10 +58,24 @@ export type CoarseVideoAnalysis = Readonly<{
   usability: number;
 }>;
 
+export type VideoCandidateBoundary =
+  | Readonly<{ kind: "media-edge"; sourceTimeMs: number }>
+  | Readonly<{
+      kind: "inferred-semantic-change";
+      estimateMs: number;
+      evidenceWindowStartMs: number;
+      evidenceWindowEndMs: number;
+      fromConcept: string;
+      toConcept: string;
+    }>
+  | Readonly<{ kind: "unknown-from-cache"; sourceTimeMs: number }>;
+
 export type VideoCandidateSourceRange = Readonly<{
   assetId: string;
   startMs: number;
   endMs: number;
+  startBoundary: VideoCandidateBoundary;
+  endBoundary: VideoCandidateBoundary;
   basisConcepts: readonly string[];
   confidence: number;
 }>;
@@ -341,21 +355,46 @@ export function createCandidateSourceRanges(input: {
   const transitions = aggregate.observations.slice(1).flatMap((current, index) => {
     const previous = aggregate.observations[index];
     if (previous.dominantConcept === current.dominantConcept) return [];
-    const boundary = Math.floor((previous.sourceTimeMs + current.sourceTimeMs) / 2);
-    if (boundary <= 0 || boundary >= fullRange.endMs) return [];
-    return [{ boundary, strength: roundScore((previous.confidence + current.confidence) / 2) }];
+    const estimateMs = Math.floor((previous.sourceTimeMs + current.sourceTimeMs) / 2);
+    if (estimateMs <= 0 || estimateMs >= fullRange.endMs) return [];
+    return [{
+      estimateMs,
+      evidenceWindowStartMs: previous.sourceTimeMs,
+      evidenceWindowEndMs: current.sourceTimeMs,
+      fromConcept: previous.dominantConcept,
+      toConcept: current.dominantConcept,
+      strength: roundScore((previous.confidence + current.confidence) / 2),
+    }];
   });
-  const selectedBoundaries = transitions
-    .sort((left, right) => right.strength - left.strength || left.boundary - right.boundary)
+  const selectedTransitions = transitions
+    .sort((left, right) => right.strength - left.strength || left.estimateMs - right.estimateMs)
     .slice(0, MAX_CANDIDATE_RANGES_PER_ASSET - 1)
-    .map((transition) => transition.boundary)
-    .sort((left, right) => left - right);
-  const boundaries = [0, ...new Set(selectedBoundaries), fullRange.endMs];
-  const candidates = boundaries.slice(0, -1).map((startMs, index) => {
-    const endMs = boundaries[index + 1];
+    .sort((left, right) => left.estimateMs - right.estimateMs);
+  const boundaryRows = [
+    { sourceTimeMs: 0, boundary: Object.freeze({ kind: "media-edge", sourceTimeMs: 0 } as const) },
+    ...selectedTransitions.map((transition) => ({
+      sourceTimeMs: transition.estimateMs,
+      boundary: Object.freeze({
+        kind: "inferred-semantic-change",
+        estimateMs: transition.estimateMs,
+        evidenceWindowStartMs: transition.evidenceWindowStartMs,
+        evidenceWindowEndMs: transition.evidenceWindowEndMs,
+        fromConcept: transition.fromConcept,
+        toConcept: transition.toConcept,
+      } as const),
+    })),
+    {
+      sourceTimeMs: fullRange.endMs,
+      boundary: Object.freeze({ kind: "media-edge", sourceTimeMs: fullRange.endMs } as const),
+    },
+  ];
+  return Object.freeze(boundaryRows.slice(0, -1).map((row, index) => {
+    const endRow = boundaryRows[index + 1];
+    const startMs = row.sourceTimeMs;
+    const endMs = endRow.sourceTimeMs;
     const supporting = aggregate.observations.filter((observation) =>
       observation.sourceTimeMs >= startMs
-      && (index === boundaries.length - 2
+      && (index === boundaryRows.length - 2
         ? observation.sourceTimeMs <= endMs
         : observation.sourceTimeMs < endMs));
     const evidence = supporting.length ? aggregateVideoFrameObservations(fullRange.assetId, supporting) : aggregate;
@@ -363,22 +402,28 @@ export function createCandidateSourceRanges(input: {
       assetId: fullRange.assetId,
       startMs,
       endMs,
+      startBoundary: row.boundary,
+      endBoundary: endRow.boundary,
       basisConcepts: Object.freeze(evidence.dominantConcepts.slice(0, 2)),
       confidence: evidence.confidence,
     });
-  });
-  return Object.freeze(candidates);
+  }));
 }
-
 function failureMessage(error: unknown): string {
   return error instanceof Error && error.message ? error.message : "Frame classification failed.";
 }
 
 function candidatesFromCachedAnalysis(analysis: VideoSemanticAnalysis): readonly VideoCandidateSourceRange[] {
-  return Object.freeze(analysis.segments.map((segment) => Object.freeze({
+  return Object.freeze(analysis.segments.map((segment, index) => Object.freeze({
     assetId: segment.assetId,
     startMs: segment.startMs,
     endMs: segment.endMs,
+    startBoundary: index === 0
+      ? Object.freeze({ kind: "media-edge" as const, sourceTimeMs: segment.startMs })
+      : Object.freeze({ kind: "unknown-from-cache" as const, sourceTimeMs: segment.startMs }),
+    endBoundary: index === analysis.segments.length - 1
+      ? Object.freeze({ kind: "media-edge" as const, sourceTimeMs: segment.endMs })
+      : Object.freeze({ kind: "unknown-from-cache" as const, sourceTimeMs: segment.endMs }),
     basisConcepts: Object.freeze(segment.concepts.slice(0, 2)),
     confidence: segment.confidence,
   })));
@@ -404,6 +449,7 @@ export async function analyzeVideoAssetTwoStage(
 
   const failures: VideoAnalysisFrameFailure[] = [];
   const observations = new Map<number, VideoFrameObservation>();
+  const requestedObservations = new Map<number, VideoFrameObservation>();
   const frameEvidence = new Map<number,ClipFrameEvidence>();
   let classifiedFrameCount = 0;
 
@@ -419,17 +465,26 @@ export async function analyzeVideoAssetTwoStage(
     const requested = new Set(timestamps);
     const returnedTimes = new Set<number>();
     for (const sample of samples) {
+      const requestedTimeMs = sample.requestedTimeMs ?? sample.sourceTimeMs;
       if (
         sample.assetId !== fullRange.assetId
-        || !requested.has(sample.sourceTimeMs)
-        || returnedTimes.has(sample.sourceTimeMs)
+        || !Number.isSafeInteger(sample.sourceTimeMs)
+        || sample.sourceTimeMs < 0
+        || sample.sourceTimeMs > fullRange.endMs
+        || !Number.isSafeInteger(requestedTimeMs)
+        || !requested.has(requestedTimeMs)
+        || returnedTimes.has(requestedTimeMs)
         || typeof sample.image !== "string"
         || sample.image.length === 0
       ) {
         fail("INVALID_INPUT", "Captured frame identity or timestamp did not match its request.");
       }
-      returnedTimes.add(sample.sourceTimeMs);
-      if (observations.has(sample.sourceTimeMs)) continue;
+      returnedTimes.add(requestedTimeMs);
+      const existingObservation = observations.get(sample.sourceTimeMs);
+      if (existingObservation) {
+        requestedObservations.set(requestedTimeMs, existingObservation);
+        continue;
+      }
       assertActive(input.signal);
       classifiedFrameCount += 1;
       if (classifiedFrameCount > MAX_TOTAL_CLASSIFIED_FRAMES_PER_ASSET) {
@@ -442,12 +497,14 @@ export async function analyzeVideoAssetTwoStage(
           if(classifications.some(p=>JSON.stringify(p.modelSource)!==JSON.stringify(CLIP_MODEL_SOURCE)))throw new Error("Missing fixed CLIP model provenance.");
           frameEvidence.set(sample.sourceTimeMs,{sourceTimeMs:sample.sourceTimeMs,image:sample.image,predictions:classifications.map(p=>({label:p.label,score:p.score,cosineSimilarity:p.cosineSimilarity!,logit:p.logit!}))});
         }
-        observations.set(sample.sourceTimeMs, adaptLocalClipFrameObservation({
+        const observation = adaptLocalClipFrameObservation({
           assetId: fullRange.assetId,
           sourceTimeMs: sample.sourceTimeMs,
           classifications,
           labelMap: input.labelMap,
-        }));
+        });
+        observations.set(sample.sourceTimeMs, observation);
+        requestedObservations.set(requestedTimeMs, observation);
       } catch (error) {
         if (error instanceof VideoAnalysisError && error.code === "ANALYSIS_ABORTED") throw error;
         failures.push(Object.freeze({
@@ -466,14 +523,16 @@ export async function analyzeVideoAssetTwoStage(
         stage: "capture",
         message: "Frame sampler did not return the requested source timestamp.",
       }));
-    }
-  };
+    }  };
 
   const coarseTimes = createCoarseFrameSampleTimes(fullRange.endMs, input.detailedSampling ?? true);
   await observe(coarseTimes, "coarse");
+  const coarseTimesSeen = new Set<number>();
   const coarseObservations = coarseTimes.flatMap((timestamp) => {
-    const observation = observations.get(timestamp);
-    return observation ? [observation] : [];
+    const observation = requestedObservations.get(timestamp);
+    if (!observation || coarseTimesSeen.has(observation.sourceTimeMs)) return [];
+    coarseTimesSeen.add(observation.sourceTimeMs);
+    return [observation];
   });
   if (coarseObservations.length === 0) {
     fail("INSUFFICIENT_EVIDENCE", "No valid coarse frame observations were produced.");
@@ -492,9 +551,19 @@ export async function analyzeVideoAssetTwoStage(
   if (newFineTimes.length > 0) await observe(newFineTimes, "fine");
 
   const segments: VideoSemanticSegment[] = candidates.map((candidate, index) => {
+    const fineTimesSeen = new Set<number>();
     const fineObservations = fineTimesByCandidate[index].flatMap((timestamp) => {
-      const observation = observations.get(timestamp);
-      return observation ? [observation] : [];
+      const observation = requestedObservations.get(timestamp);
+      if (
+        !observation
+        || fineTimesSeen.has(observation.sourceTimeMs)
+        || observation.sourceTimeMs < candidate.startMs
+        || observation.sourceTimeMs > candidate.endMs
+      ) {
+        return [];
+      }
+      fineTimesSeen.add(observation.sourceTimeMs);
+      return [observation];
     });
     if (fineObservations.length === 0) {
       fail("INSUFFICIENT_EVIDENCE", `Candidate range ${candidate.startMs}-${candidate.endMs} has no fine evidence.`);

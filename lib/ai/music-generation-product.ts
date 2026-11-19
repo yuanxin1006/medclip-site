@@ -39,6 +39,7 @@ export type CompletedMusicPlayback = {
   artist: string;
   durationSeconds: number;
   src: string;
+  audioPath?: string;
   source: "medclip_storage" | "local_test_fixture";
 };
 

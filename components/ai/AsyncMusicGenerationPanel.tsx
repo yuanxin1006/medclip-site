@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AIProviderId } from "../../lib/ai/types";
 import { useAuth } from "../auth/AuthProvider";
+import { usePrivateMedia } from "../works/usePrivateMedia";
 import MusicPlayer from "../music/MusicPlayer";
 import AITaskProviderSelector from "./AITaskProviderSelector";
 import {
@@ -41,7 +42,12 @@ const RELEASE_UNAVAILABLE: RemoteMusicGenerationAvailability = {
   testerModeEnabled: false,
 };
 
-export default function AsyncMusicGenerationPanel({
+export default function AsyncMusicGenerationPanel(props: AsyncMusicGenerationPanelProps) {
+  const ownerId = useAuth().user?.id ?? "anonymous";
+  return <MusicGenerationPanel key={ownerId} {...props} />;
+}
+
+function MusicGenerationPanel({
   creativeRequirement,
   lyrics,
   songTitle,
@@ -52,6 +58,7 @@ export default function AsyncMusicGenerationPanel({
   const [viewState, setViewState] = useState<MusicGenerationViewState>("IDLE");
   const [operation, setOperation] = useState<SafeMusicOperation | null>(null);
   const [playback, setPlayback] = useState<CompletedMusicPlayback | null>(null);
+  const privateAudio = usePrivateMedia("music-audio", playback?.audioPath);
   const [error, setError] = useState<string | null>(null);
   const [remoteAvailability, setRemoteAvailability] = useState<RemoteMusicGenerationAvailability>(RELEASE_UNAVAILABLE);
   const [availabilityLoading, setAvailabilityLoading] = useState(false);
@@ -289,11 +296,13 @@ export default function AsyncMusicGenerationPanel({
       <MusicPlayer
         artist={playback.artist}
         durationSeconds={playback.durationSeconds}
-        src={playback.src}
+        src={playback.source === "local_test_fixture" ? playback.src : privateAudio.url ?? null}
+        loading={privateAudio.loading}
+        error={privateAudio.failed ? "暂时无法读取私有歌曲。" : undefined}
         title={playback.title}
       />
-      <p>该结果保持为仅本人可见的未发布草稿，不会自动发布。</p>
-      <Link href="/music">前往音乐作品管理草稿</Link>
+      <p>歌曲已私有保存，仅自己可见。</p>
+      <Link href="/music">前往我的作品</Link>
     </div>}
 
     {(viewState === "COMPLETED" || viewState === "FAILED") && <button

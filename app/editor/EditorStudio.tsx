@@ -12,37 +12,55 @@ import {
 import AITaskProviderSelector from "../../components/ai/AITaskProviderSelector";
 import AITaskResultPreview from "../../components/ai/AITaskResultPreview";
 import { useAuth } from "../../components/auth/AuthProvider";
+import { saveFinalVideoDraft, saveVideoProject } from "../../lib/works/works";
+import { parseSavedVideoProject, type ProjectFileRef, type SavedVideoProject } from "../../lib/works/video-project";
+import type { OpenVideoProject } from "./OwnVideoProjectEditor";
+import VideoProjectSaveDialog from "./VideoProjectSaveDialog";
 import {
-  AITaskClientError,
   runAITask,
   type AITaskSuccessResult,
+  type EditorAITaskId,
+  type EditorTaskInput,
 } from "../../lib/ai/tasks";
 import type { AIProviderId } from "../../lib/ai/types";
 import TimelineEditor from "../TimelineEditor";
-import {OutputCanvasSettings} from "../OutputCanvasSettings";
-import {changeOutputCanvas,outputCanvasSize,isCanvasOnlyChange} from "../editor-output-settings";
 import {renderTimelineExport} from "../editor-export";
-import { decodeVideoSpeechPcm } from "../editor-export-media";
+import { preflightRetimedSong } from "../editor-retimed-song";
+import { songTimelineDuration } from "../editor-song-speed";
+import { exportVisibleSpans } from "../editor-export-clock";
 import {EditorCaptionView} from "../editor-caption-view";
 import {EDITOR_FLOW_STAGES,friendlyEditingError,validateVisualRelink,type EditorFlowStage} from "../editor-workflow";
-import {
-  canRecoverLegacyEditorDraft, editorDraftKey, findLocalMediaReference, identifyLocalMedia, LEGACY_EDITOR_DRAFT_KEY,
-  LEGACY_EDITOR_OWNER_KEY, MAX_EDITOR_MEDIA_BYTES,
-  needsInitialVisualTimeline, sameLocalMedia, visualTimelineClips, type LocalMediaIdentity,
-} from "../editor-local-media";
 import {guardManualTimelineMutationV1} from "../editor-manual-constraint-guard";
 import { CLIP_TEST_ENABLED } from "../editor-clip-evidence";
+import { analyzeVideoForVisualReview, type VisualReviewAnalysis } from "../editor-visual-review-analysis";
 import { ClipEvidencePanel } from "../editor-clip-evidence-panel";
+import { planConfirmedVisualSplit, visualSplitEvidenceIsCurrent } from "../editor-confirmed-visual-split";
 import { generateEditorProposal } from "../editor-proposal-orchestrator";
+import { OUTPUT_ASPECT_RATIOS, isOutputAspectRatio, outputCanvasSize, type OutputAspectRatio } from "../editor-output-ratio";
 import { PlanEvidencePanel } from "../editor-plan-evidence-panel";
+import { MultiVideoMatchPanel } from "./MultiVideoMatchPanel";
+import { digestSourceFile } from "./restore-visual-observation";
+import { alignPlainLyrics, detectLyricSpeechRegions, lyricRecognitionWindows, recognizedLyricWindow, LYRIC_ALIGNMENT_LIMITS } from "../editor-lyric-alignment";
+import { mergeCurrentSongCaptions, projectSongCaptions, selectedLyricSong, type SelectedLyricSong } from "../editor-song-range";
+import type { LyricsCoverageRequest } from "../editor-lyrics-coverage";
+import { LyricTimingPanel, type TranscriptAudioRange } from "./LyricTimingPanel";
+import { SubtitleAudioPreview, type SubtitleAudioPart, type SubtitleListenRequest } from "./SubtitleAudioPreview";
+import type { LyricClipSelection } from "../editor-lyric-windows";
+import { planLyricsCoverageTimeline, planLyricTimeline, planSemanticTimeline, type MatchedVideoHit, type SongBinding } from "../editor-semantic-reorder";
+import { LocalVideoSearchPanel, type VisualMatchCandidate } from "./LocalVideoSearchPanel";
+import { FrameVisionPanel, type FrameVisionEvidence } from "./FrameVisionPanel";
 import { CollaborativeEditingOptionsPanel } from "../editor-collaborative-options-panel";
 import { EditorDecisionExplanationPanel } from "../editor-decision-explanation-panel";
 import { deriveEditorDecisionExplanationsV1 } from "../editor-decision-explanations";
 import { deriveProtectedTimelineAnnotationsV1, type ProtectedTimelineAnnotationV1 } from "../editor-protected-timeline";
 import { CreativeIntentPanel } from "../editor-creative-intent-panel";
+import { parseCreativeIntentModelOutputV1 } from "../editor-creative-intent-intake";
 import {
+  analyzingCreativeIntentSessionV1,
   confirmCreativeIntentGroundingV1,
+  creativeIntentReadySessionV1,
   emptyCreativeIntentSessionV1,
+  evaluateCreativeIntentSessionV1,
   invalidateCreativeIntentSessionV1,
   resolveCreativeIntentConflictV1,
   type CreativeIntentSessionV1,
@@ -89,11 +107,9 @@ import {
   type RepairReviewState,
 } from "../editor-repair";
 import {
+  AIEditingPlanValidationError,
   applyAIEditingPlan,
   createSafeEditorAIContext,
-  explicitVideoSpeedTarget,
-  parseAIEditingPlan,
-  verifyExplicitVideoSpeedPlan,
   type EditorAIApplyResult,
 } from "../editor-ai-requirements";
 import {
@@ -136,7 +152,6 @@ import {
 } from "../editor-secondary-audio";
 import {
   TranscriptionFailure,
-  applyReferenceTranscript,
   detectSpeechRegions,
   transcriptionOutputToCaptions,
   videoTranscriptionSegments,
@@ -167,7 +182,7 @@ import {
 } from "../editor-video-semantic";
 import { inspectEditorVisualContext, editorVisualContextMessage } from "../editor-visual-readiness";
 import type { ConstraintSetV1 } from "../editor-constraints";
-import { ConstraintEnforcementBlockedError, type ConstraintEnforcementResultV1 } from "../editor-constraint-enforcement";
+import type { ConstraintEnforcementResultV1 } from "../editor-constraint-enforcement";
 import {
   ReferenceObjectUrlOwner,
   analyzeReferenceVideoFile,
@@ -204,7 +219,7 @@ type Asset = {
   file?: File;
   mime?: string;
   duration?: number;
-  mediaIdentity?: LocalMediaIdentity;
+  codecStatus?: "ready" | "incompatible" | "converting" | "error";
   semanticTopic?: string;
   semanticScore?: number;
 };
@@ -215,6 +230,7 @@ type AudioAsset = {
   size: string;
   url?: string;
   duration: number;
+  digest?: string;
 };
 
 type JobState = "idle" | "processing" | "done";
@@ -249,39 +265,14 @@ type RenderState = "idle" | "rendering" | "ready" | "error";
 type AiState = "idle" | "loading" | "running" | "ready" | "error";
 type TranscriptionQuality = "fast" | "accurate";
 
-const unavailableEditorTools = [
-  ["分析创作意图", "当前服务未注册独立的创作意图与保护范围解析任务。"],
-  ["字幕语义规划", "服务商尚未启用字幕语义规划。"],
-  ["素材匹配计划", "服务商尚未启用素材匹配，按画面内容选镜头仍需视觉理解能力。"],
-  ["时间线规划", "服务商尚未启用通用时间线规划。可按明确的片段和时间生成待审核建议。"],
-  ["生成剪辑简报", "服务商尚未启用剪辑简报。"],
-] as const;
-
-type EditorRequirementsReview = {
-  result: AITaskSuccessResult;
-  operationCount: number;
-  project: EditorProject;
-  assets: readonly Asset[];
-  audioSelection: AudioSelection;
-  audioDurationMs: number;
-  requirement: string;
-  userId: string;
-  provider: AIProviderId;
-  constraintSet: ConstraintSetV1 | null;
-  intentSession: CreativeIntentSessionV1;
-};
-
-function editorRequirementsError(error: unknown): string {
-  if (error instanceof AITaskClientError) {
-    return error.code === "INVALID_TASK" || error.code === "PROVIDER_NOT_SUPPORTED_FOR_TASK"
-      ? "当前 AI 服务未启用剪辑需求解析。"
-      : error.message;
-  }
-  if (error instanceof ConstraintEnforcementBlockedError) {
-    return "建议与当前保护约束冲突，时间线没有修改。";
-  }
-  return "AI 返回的剪辑计划未通过安全校验，时间线没有修改。";
-}
+const editorAITaskActions: ReadonlyArray<{ id: EditorAITaskId; label: string }> = [
+  { id: "editor.creative_intent_parse", label: "分析创作意图" },
+  { id: "editor.requirements_parse", label: "解析剪辑需求" },
+  { id: "editor.subtitle_semantic_plan", label: "字幕语义规划" },
+  { id: "editor.asset_match_plan", label: "素材匹配计划" },
+  { id: "editor.timeline_plan", label: "时间线规划" },
+  { id: "editor.editing_brief", label: "生成剪辑简报" },
+];
 
 type Classification = Array<import("../editor-video-analysis").RawLocalClipClassification>;
 
@@ -462,20 +453,20 @@ function readMediaDuration(url: string, mediaType: "audio" | "video") {
     const finish = (duration?: number) => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
       media.removeAttribute("src");
       media.load();
       resolve(duration);
     };
     const timer = window.setTimeout(() => finish(), 5000);
-    const readDuration = () => Number.isFinite(media.duration) && media.duration > 0 ? media.duration : undefined;
-    media.preload = media instanceof HTMLVideoElement ? "auto" : "metadata";
-    if (media instanceof HTMLVideoElement) {
-      media.onloadeddata = () => finish(media.videoWidth > 0 ? readDuration() : undefined);
-    } else {
-      media.onloadedmetadata = () => finish(readDuration());
-    }
-    media.onerror = () => finish();
+    media.preload = "metadata";
+    media.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      finish(Number.isFinite(media.duration) ? media.duration : undefined);
+    };
+    media.onerror = () => {
+      window.clearTimeout(timer);
+      finish();
+    };
     media.src = url;
   });
 }
@@ -582,15 +573,18 @@ const MAX_IMAGE_SHOT_SECONDS = 4;
 const MAX_IMAGE_TOTAL_SECONDS = 6;
 const MAX_FALLBACK_SHOT_SECONDS = 1.25;
 
-async function decodeAudioToMono16k(url: string) {
+async function decodeAudioToMono16k(url: string, limits?: { signal: AbortSignal; maxBytes: number; maxDurationMs: number }) {
   const AudioContextClass = window.AudioContext;
   const audioContext = new AudioContextClass();
   try {
-    const encoded = await fetch(url).then((response) => {
+    const encoded = await fetch(url, { signal: limits?.signal }).then((response) => {
       if (!response.ok) throw new Error("无法读取音频文件");
       return response.arrayBuffer();
     });
-    const decoded = await audioContext.decodeAudioData(encoded.slice(0));
+    if (limits && encoded.byteLength > limits.maxBytes) throw new Error("歌曲文件超过 40 MiB，请分段校准。");
+    const decoded = await audioContext.decodeAudioData(encoded);
+    limits?.signal.throwIfAborted();
+    if (limits && decoded.duration * 1000 > limits.maxDurationMs + 20) throw new Error("歌曲超过 5 分钟，请分段校准。");
     const frameCount = Math.max(1, Math.ceil(decoded.duration * 16000));
     const offline = new OfflineAudioContext(1, frameCount, 16000);
     const source = offline.createBufferSource();
@@ -612,8 +606,7 @@ function createEditorProject(
   preparedAssets: Asset[],
   audioSelection: AudioSelection,
   durationSeconds: number,
-  ratio: string,
-  defaultFit: "cover" | "contain" = "cover"
+  ratio: string
 ): EditorProject {
   const videoClips = plan.map((segment, index) => {
     const asset = preparedAssets.find((item) => item.id === segment.assetId);
@@ -639,7 +632,7 @@ function createEditorProject(
       timelineEndMs,
       sourceInMs,
       sourceOutMs: Number.isFinite(sourceOutMs) ? sourceOutMs : sourceInMs + Math.max(100, timelineEndMs - timelineStartMs),
-      transform: segment.transform ?? { ...DEFAULT_TRANSFORM,fit:defaultFit },
+      transform: segment.transform ?? { ...DEFAULT_TRANSFORM },
       speedCurve: segment.speedCurve?.length
         ? segment.speedCurve.map((point) => ({ ...point }))
         : DEFAULT_SPEED_CURVE.map((point) => ({ ...point })),
@@ -654,14 +647,12 @@ function createEditorProject(
     updatedAt: new Date().toISOString(),
     durationMs: Math.max(1000, Math.round(durationSeconds * 1000)),
     ratio,
-    visualTimelineInitialized: videoClips.length > 0,
     audioSelection: normalizeAudioSelection(audioSelection),
     assets: preparedAssets.map((asset) => ({
       id: asset.id,
       name: asset.name,
       kind: asset.kind,
-      durationMs: Math.round((asset.duration ?? 0) * 1000),
-      ...(asset.mediaIdentity ? { mediaIdentity: asset.mediaIdentity } : {}),
+      durationMs: Math.round((asset.duration ?? 0) * 1000)
     })),
     tracks: [
       { id: "audio-main", type: "audio", name: "主音频", clips: [], locked: true },
@@ -722,13 +713,12 @@ function matchSegmentSourceTime(segment: MatchSegment, seconds: number) {
   return sourceTimeAtTimelineMs(clip, seconds * 1000) / 1000;
 }
 
-export default function Home() {
-  const { user, loading } = useAuth();
-  if (loading) return <main className="app-shell" role="status">正在恢复剪辑工作区…</main>;
-  return <EditorWorkspace key={editorDraftKey(user?.id ?? null)} userId={user?.id ?? null} />;
-}
-
-function EditorWorkspace({ userId }: { userId: string | null }) {
+export default function Home({ cloud }: { cloud?: OpenVideoProject } = {}) {
+  const [cloudWork, setCloudWork] = useState(cloud?.work);
+  const [saveDialog, setSaveDialog] = useState(false);
+  const [saveFinalDialog, setSaveFinalDialog] = useState(false);
+  const [savedFinalUrl, setSavedFinalUrl] = useState("");
+  const visionUserId = useAuth().user?.id;
   const mediaInput = useRef<HTMLInputElement>(null);
   const audioInput = useRef<HTMLInputElement>(null);
   const subtitleInput = useRef<HTMLInputElement>(null);
@@ -750,6 +740,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const referenceObjectUrlOwnerRef = useRef<ReferenceObjectUrlOwner | null>(null);
   const referenceAnalysisTokenRef = useRef(0);
   const acceptanceInputHydratedRef = useRef(false);
+  const ffmpegRef = useRef<InstanceType<(typeof import("@ffmpeg/ffmpeg"))["FFmpeg"]> | null>(null);
   const videoAudioQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const transcriptionWorkerRef = useRef<Worker | null>(null);
   const activeTranscriptionRequestRef = useRef("");
@@ -764,47 +755,76 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     reject: (error: Error) => void;
   }>());
   const [assets, setAssets] = useState<Asset[]>([]);
-  const [excludedInitialAssetIds, setExcludedInitialAssetIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [mediaImportBusy, setMediaImportBusy] = useState(false);
-  const [legacyRelink, setLegacyRelink] = useState<{ assetId: string; file: File; preview: string } | null>(null);
-  const mediaImportLock = useRef(false);
-  const mediaLifetime = useRef(false);
-  const importedObjectUrls = useRef(new Set<string>());
-  useEffect(() => () => { if (legacyRelink) URL.revokeObjectURL(legacyRelink.preview); }, [legacyRelink]);
-  const [mediaImportError, setMediaImportError] = useState("");
+  const confirmedVisualSplitForm = useRef<HTMLFormElement>(null);
+  const timedVisualCandidate = useRef<VisualMatchCandidate | null>(null);
+  const [frameVisionAssetId, setFrameVisionAssetId] = useState<string | null>(null);
+  const [frameVisionEvidence, setFrameVisionEvidence] = useState<FrameVisionEvidence | null>(null);
+  const localVideoAssets = assets.filter((asset) => asset.kind === "视频" && asset.file && asset.preview?.startsWith("blob:"));
+  const frameVisionAssets = localVideoAssets.filter((asset) => (asset.duration ?? 0) > 0);
+  const frameVisionAsset = frameVisionAssets.find((asset) => asset.id === frameVisionAssetId) ?? frameVisionAssets[0];
+  const currentFrameVisionEvidence = frameVisionEvidence && frameVisionAsset
+    && frameVisionEvidence.assetId === frameVisionAsset.id && frameVisionEvidence.sourceUrl === frameVisionAsset.preview
+    && frameVisionEvidence.ownerUserId === visionUserId
+    ? frameVisionEvidence : null;
+  const visualAssetRevisions = useRef(new WeakMap<File, Map<string, string>>());
+  const visualReviewByAsset = useRef(new Map<string, VisualReviewAnalysis>());
+  const visualRevision = (asset: Asset, register = false): string | undefined => {
+    if (!asset.file || !asset.preview) return undefined;
+    let byPreview = visualAssetRevisions.current.get(asset.file);
+    if (!register) return byPreview?.get(asset.preview);
+    if (!byPreview) {
+      byPreview = new Map();
+      visualAssetRevisions.current.set(asset.file, byPreview);
+    }
+    let revision = byPreview.get(asset.preview);
+    if (!revision) {
+      revision = crypto.randomUUID();
+      byPreview.set(asset.preview, revision);
+    }
+    return revision;
+  };
+  const [editorProject, setEditorProject] = useState<EditorProject | null>(null);
   const [audios, setAudios] = useState<AudioAsset[]>([]);
   // With no explicit choice, a narration upload retains the legacy workflow.
   const [audioModeChoice, setAudioModeChoice] = useState<AudioInputMode | null>(null);
   const [originalVolume, setOriginalVolume] = useState(1);
   const [musicVolume, setMusicVolume] = useState(0.25);
-  const audioMode = audioModeChoice ?? (audios.length ? "external" : "original");
+  const savedAudioFiles = cloud?.snapshot.files.mainAudio ?? [];
+  const missingSavedAudio = savedAudioFiles.filter((expected) => !audios.some((audio) => audio.id === expected.id && audio.digest === expected.sha256));
+  const assignedSong = editorProject?.primarySongAssetId;
+  const assignedSongReady = typeof assignedSong === "string" && audios.length === 1 && Boolean(audios[0].url)
+    && (audios[0].id === assignedSong || Boolean(editorProject?.primarySongDigest && audios[0].digest === editorProject.primarySongDigest))
+    && Math.round(audios[0].duration * 1000) === editorProject?.audioSelection.sourceDurationMs;
+  const audioMode = typeof assignedSong === "string" ? (assignedSongReady ? "external" : "silent")
+    : audioModeChoice ?? (assignedSong === null ? "original" : audios.length ? "external" : "original");
   const videoVolume = audioMode === "original" ? 1 : audioMode === "mix" ? originalVolume : 0;
   const originalEnabled = videoVolume > 0;
   const externalEnabled = audioMode === "external" || audioMode === "mix";
-  const videoTranscription = audioMode === "original" || audioMode === "mix";
+  const [mixRecognitionSource, setMixRecognitionSource] = useState<"video" | "external" | "">("");
+  const recognitionSource = audioMode === "original" ? "video" : audioMode === "external" ? "external" : audioMode === "mix" ? mixRecognitionSource : "";
+  const videoTranscription = recognitionSource === "video";
   const [subtitleSource, setSubtitleSource] = useState<SubtitleSource>("auto");
   const [subtitleName, setSubtitleName] = useState("");
   const [subtitleText, setSubtitleText] = useState("");
   const [captionRecords, setCaptionRecords] = useState<TimelineCaption[]>([]);
+  const sourceLyricsRef = useRef<{ digest: string; captions: TimelineCaption[] } | undefined>(undefined);
   const [recognizedSubtitleText, setRecognizedSubtitleText] = useState("");
   const recognizedCaptionRecords = useRef<TimelineCaption[]>([]);
   const [transcriptionState, setTranscriptionState] = useState<AiState>("idle");
   const [transcriptionProgress, setTranscriptionProgress] = useState(0);
   const [transcriptionError, setTranscriptionError] = useState("");
   const [transcriptionErrorStack, setTranscriptionErrorStack] = useState("");
-  const [transcriptionStage, setTranscriptionStageState] = useState<TranscriptionStage>("waiting");
-  const transcriptionStageRef = useRef<TranscriptionStage>("waiting");
-  const setTranscriptionStage = (stage: TranscriptionStage) => {
-    transcriptionStageRef.current = stage;
-    setTranscriptionStageState(stage);
-  };
+  const [transcriptionStage, setTranscriptionStage] = useState<TranscriptionStage>("waiting");
   const [failureStage, setFailureStage] = useState<TranscriptionStage | null>(null);
-  const [referenceTranscript, setReferenceTranscript] = useState("");
+  const [recognitionMethod, setRecognitionMethod] = useState<"automatic" | "transcript">("automatic");
+  const [listenRequest, setListenRequest] = useState<SubtitleListenRequest | null>(null);
+  const [recognitionPlayhead, setRecognitionPlayhead] = useState(0);
   const [medicalTerms, setMedicalTerms] = useState("");
   const [transcriptionQuality, setTranscriptionQuality] = useState<TranscriptionQuality>("accurate");
   const [matchingState, setMatchingState] = useState<AiState>("idle");
   const [matchingProgress, setMatchingProgress] = useState(0);
   const [matchSegments, setMatchSegments] = useState<MatchSegment[]>([]);
+  const [conversionProgress, setConversionProgress] = useState(0);
   const [durationMode, setDurationMode] = useState<DurationMode>("audio");
   const [customDuration, setCustomDuration] = useState(60);
   const [audioSelection, setAudioSelection] = useState<AudioSelection>(() =>
@@ -822,10 +842,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const [requirementDialogOpen, setRequirementDialogOpen] = useState(false);
   const [selectedAIProvider, setSelectedAIProvider] = useState<AIProviderId | null>(null);
   const [editorAITaskBusy, setEditorAITaskBusy] = useState(false);
-  const editorAITaskInFlight = useRef(false);
-  const editorAITaskViewVersion = useRef(0);
   const [editorAITaskError, setEditorAITaskError] = useState<string | null>(null);
-  const [requirementsReview, setRequirementsReview] = useState<EditorRequirementsReview | null>(null);
+  const [editorAIPlan, setEditorAIPlan] = useState<AITaskSuccessResult | null>(null);
   const [editorAIApplyResult, setEditorAIApplyResult] = useState<EditorAIApplyResult | null>(null);
   const [previewPlaying, setPreviewPlaying] = useState(false);
   const [previewElapsed, setPreviewElapsed] = useState(0);
@@ -837,19 +855,15 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const [renderedVideoSize, setRenderedVideoSize] = useState("");
   const [renderError, setRenderError] = useState("");
   const [dragging, setDragging] = useState(false);
-  const canvasChangeRef = useRef(false);
-  const [ratio, setRatio] = useState("9:16");
+  const [initialRatio, setInitialRatio] = useState<OutputAspectRatio>("9:16");
+  const ratio = editorProject?.ratio ?? initialRatio;
   const [fillMode, setFillMode] = useState("智能适配");
   const [subtitle, setSubtitle] = useState("白字黑描边");
   const [consent, setConsent] = useState(false);
   const [jobState, setJobState] = useState<JobState>("idle");
   const [startingJob, setStartingJob] = useState(false);
-  const startingEditor = useRef(false);
   const [progress, setProgress] = useState(0);
   const [notice, setNotice] = useState("");
-  const [editorProject, setEditorProject] = useState<EditorProject | null>(null);
-  const latestMediaState = useRef({ editorProject, assets });
-  useEffect(() => { latestMediaState.current = { editorProject, assets }; }, [editorProject, assets]);
   const [secondaryAudioSources, setSecondaryAudioSources] = useState<Record<string, string>>({});
   const [editorAIUndoProjects, setEditorAIUndoProjects] = useState<EditorProject[]>([]);
   const setEditorAIUndoProject = (snapshot: EditorProject | null) => {
@@ -862,6 +876,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const [optionReviewById, setOptionReviewById] = useState<Readonly<Record<string, HumanReviewState>>>({});
   const [activeConstraintSet, setActiveConstraintSet] = useState<ConstraintSetV1 | null>(null);
   const [creativeIntentSession, setCreativeIntentSession] = useState<CreativeIntentSessionV1>(() => emptyCreativeIntentSessionV1());
+  const planReviewRegion = useRef<HTMLDivElement>(null);
   const [editorProposalReview, setEditorProposalReview] = useState<HumanReviewState | null>(null);
   const [reviewedPlanEvidence, setReviewedPlanEvidence] = useState<PlanEvidence | null>(null);
   const [reviewedEvidenceProposal, setReviewedEvidenceProposal] = useState<EditorProposalBundle | null>(null);
@@ -876,6 +891,19 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const [proposalStaleMessage, setProposalStaleMessage] = useState<string | null>(null);
   const [proposalError, setProposalError] = useState<Readonly<{ status: ProposalGenerationStatus; message: string }> | null>(null);
   const [musicVideoLyricsDraft, setMusicVideoLyricsDraft] = useState("");
+  useEffect(() => {
+    try {
+      const draft = sessionStorage.getItem("medclip-editor-transcript-draft");
+      if (draft) { setMusicVideoLyricsDraft(draft); setRecognitionMethod("transcript"); }
+    } catch { /* This tab may not have browser storage. */ }
+  }, []);
+  const updateSourceTranscript = (value: string) => {
+    setMusicVideoLyricsDraft(value);
+    try {
+      if (value.trim()) sessionStorage.setItem("medclip-editor-transcript-draft", value);
+      else sessionStorage.removeItem("medclip-editor-transcript-draft");
+    } catch { /* The live editor still keeps the text. */ }
+  };
   const [musicVideoResult, setMusicVideoResult] = useState<MusicVideoLinkageResultV1 | null>(null);
   const [musicVideoBusy, setMusicVideoBusy] = useState(false);
   const [referenceVideoName, setReferenceVideoName] = useState("");
@@ -1024,43 +1052,61 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     audio: Float32Array,
     model: string,
     prompt: string,
-    timestampRetry = false
+    timestampRetry = false,
+    lyricTiming?: "word" | "phrase"
   ) =>
     new Promise<TranscriptionOutput>((resolve, reject) => {
       const requestId = crypto.randomUUID();
       activeTranscriptionRequestRef.current = requestId;
       transcriptionRequestsRef.current.set(requestId, { resolve, reject });
       getTranscriptionWorker().postMessage(
-        { type: "transcribe", requestId, model, audio, prompt, timestampRetry },
+        { type: "transcribe", requestId, model, audio, prompt, timestampRetry, lyricTiming },
         [audio.buffer]
       );
     });
 
-  const requestImageClassification = (image: string, labels: string[]) =>
+  const requestImageClassification = (image: string, labels: string[], signal?: AbortSignal) =>
     new Promise<Classification>((resolve, reject) => {
+      signal?.throwIfAborted();
+      if (activeClassificationRequestRef.current) { reject(new Error("本地视觉模型正在处理另一张画面。")); return; }
+      const worker = getTranscriptionWorker(CLIP_TEST_ENABLED);
       const requestId = crypto.randomUUID();
+      const cleanup = () => signal?.removeEventListener("abort", abort);
+      const abort = () => {
+        classificationRequestsRef.current.delete(requestId);
+        if (activeClassificationRequestRef.current === requestId) {
+          activeClassificationRequestRef.current = "";
+          if (clipWorkerRef.current === worker) {
+            worker.terminate();
+            clipWorkerRef.current = null;
+          }
+        }
+        reject(signal?.reason);
+      };
       activeClassificationRequestRef.current = requestId;
-      classificationRequestsRef.current.set(requestId, { resolve, reject });
-      getTranscriptionWorker(CLIP_TEST_ENABLED).postMessage({
-        type: "classify",
-        requestId,
-        image,
-        labels
-      });
+      classificationRequestsRef.current.set(requestId, { resolve: (result) => { cleanup(); resolve(result); },
+        reject: (error) => { cleanup(); reject(error); } });
+      signal?.addEventListener("abort", abort, { once: true });
+      worker.postMessage({ type: "classify", requestId, image, labels });
     });
 
-  const stopTranscription = (showNotice = true) => {
+  const stopTranscription = (showNotice = true, stopVisual = true) => {
     transcriptionRunTokenRef.current += 1;
     transcriptionWorkerRef.current?.terminate();
-    clipWorkerRef.current?.terminate();clipWorkerRef.current=null;
+    if (stopVisual) {
+      clipWorkerRef.current?.terminate();
+      clipWorkerRef.current = null;
+    }
     transcriptionWorkerRef.current = null;
     const cancelled = new DOMException("音频识别已取消", "AbortError");
     transcriptionRequestsRef.current.forEach(({ reject }) => reject(cancelled));
     transcriptionRequestsRef.current.clear();
     activeTranscriptionRequestRef.current = "";
-    classificationRequestsRef.current.forEach(({ reject }) => reject(cancelled));
-    classificationRequestsRef.current.clear();
-    activeClassificationRequestRef.current = "";
+    if (stopVisual) {
+      classificationRequestsRef.current.forEach(({ reject }) => reject(cancelled));
+      classificationRequestsRef.current.clear();
+      activeClassificationRequestRef.current = "";
+    }
     setTranscriptionState(recognizedSubtitleText ? "ready" : "idle");
     setTranscriptionProgress(recognizedSubtitleText ? 100 : 0);
     setTranscriptionError("");
@@ -1096,19 +1142,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   }, []);
 
   useEffect(() => {
-    mediaLifetime.current = true;
-    const urls = importedObjectUrls.current;
-    return () => {
-      mediaLifetime.current = false;
-      for (const url of urls) URL.revokeObjectURL(url);
-      urls.clear();
-    };
-  }, []);
-
-  const restoreDraft = (restored: EditorProject) => {
-    if (visualTimelineClips(restored).length && restored.visualTimelineInitialized !== true) {
-      restored = { ...restored, visualTimelineInitialized: true };
-    }
+    const restored = cloud?.snapshot.timeline ?? parseEditorProject(window.localStorage.getItem("medclip-editor-draft-v1"));
+    const rememberedRatio = cloud?.snapshot.timeline.ratio ?? window.localStorage.getItem("medclip-editor-output-ratio-v1");
+    if (isOutputAspectRatio(rememberedRatio)) setInitialRatio(rememberedRatio);
     if (!restored) return;
     if (ACCEPTANCE_INPUT_HYDRATION_BUILD_ENABLED && !acceptanceInputHydratedRef.current) {
       acceptanceInputHydratedRef.current = true;
@@ -1134,12 +1170,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     }
     setEditorAIUndoProject(null);
     setEditorProject(restored);
-    setAssets(restored.assets.map(asset => ({
-      id: asset.id, name: asset.name, kind: asset.kind,
-      duration: asset.durationMs / 1000,
-      size: asset.mediaIdentity?.bytes ? formatSize(asset.mediaIdentity.bytes) : "",
-      mediaIdentity: asset.mediaIdentity,
-    })));
+    if (cloud) {
+      setAudioModeChoice(cloud.snapshot.audio.mode);
+      setOriginalVolume(cloud.snapshot.audio.originalVolume);
+      setMusicVolume(cloud.snapshot.audio.musicVolume);
+    }
     // Restore the draft in the background, but always land on the main studio.
     // The user can explicitly enter the full-screen timeline with “继续精剪”.
     setEditorOpen(false);
@@ -1152,7 +1187,6 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         ? "audio"
         : "custom"
     );
-    setRatio(restored.ratio);
     setMatchSegments(projectToMatchSegments(restored));
     syncCaptionRecordsFromProject(restored);
     setSubtitleTimelineBasis("selection");
@@ -1163,41 +1197,13 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     }
     setJobState("done");
     setProgress(100);
-    setNotice("已恢复剪辑工程。请在添加素材中重新关联本地文件。");
-  };
-
-  const [draftLoaded, setDraftLoaded] = useState(false);
-  const [legacyDraftAvailable, setLegacyDraftAvailable] = useState(false);
-  const storageKey = editorDraftKey(userId);
-  useEffect(() => {
-    const restored = parseEditorProject(window.localStorage.getItem(storageKey));
-    if (restored) restoreDraft(restored);
-    else {
-      setLegacyDraftAvailable(Boolean(userId && window.localStorage.getItem(LEGACY_EDITOR_DRAFT_KEY))
-        && canRecoverLegacyEditorDraft(window.localStorage, storageKey));
-    }
-    setDraftLoaded(true);
-    // Account changes remount the workspace, including its File and URL references.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storageKey]);
+    setNotice(cloud ? "已打开私有视频作品。请重新关联原文件以恢复预览。" : "已恢复上次工程结构；如需预览本地素材，请重新上传并在编辑器中替换关联");
+  }, [cloud]);
 
   useEffect(() => {
-    if (draftLoaded && editorProject) {
-      window.localStorage.setItem(storageKey, JSON.stringify(editorProject));
-    }
-  }, [draftLoaded, editorProject, storageKey]);
-
-  const recoverLegacyDraft = () => {
-    if (!userId || editorProject || assets.length || !canRecoverLegacyEditorDraft(window.localStorage, storageKey)) return;
-    const restored = parseEditorProject(window.localStorage.getItem(LEGACY_EDITOR_DRAFT_KEY));
-    if (!restored) {
-      setMediaImportError("旧工程记录无法读取，原始记录已保留。");
-      return;
-    }
-    window.localStorage.setItem(LEGACY_EDITOR_OWNER_KEY, storageKey);
-    setLegacyDraftAvailable(false);
-    restoreDraft(restored);
-  };
+    if (!editorProject || cloud) return;
+    window.localStorage.setItem("medclip-editor-draft-v1", JSON.stringify(editorProject));
+  }, [editorProject, cloud]);
 
   useEffect(() => {
     setCaptionVisibleCount(60);
@@ -1207,9 +1213,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   // never rebases: any manual/source change clears an active proposal and the
   // execution boundary performs the same fingerprint check again.
   useEffect(() => {
-    const canvasOnly = canvasChangeRef.current;
-    canvasChangeRef.current = false;
-    if (creativeIntentSession.intent && !canvasOnly) {
+    if (creativeIntentSession.intent) {
       invalidateCreativeIntent(requirements, "项目、媒体或时间线已变化，请重新分析并确认保护范围。");
     }
     if (editorProposal) {
@@ -1230,7 +1234,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     // Proposal/evidence state is intentionally not a dependency: generating a proposal
     // is not itself a source-state change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editorProject, assets, audios, captionRecords, audioSelection, ratio, subtitleSource]);
+  }, [editorProject, assets, audios, audioModeChoice, captionRecords, audioSelection, ratio, subtitleSource, musicVideoLyricsDraft]);
 
   useEffect(() => {
     if (jobState !== "processing") return;
@@ -1293,7 +1297,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     []
   );
   const audioDurationMs = Math.max(0, Math.round(audioDuration * 1000));
-  const selectedAudioDuration = audioSelection.selectedDurationMs / 1000;
+  const effectiveSong = audios.length === 1 ? selectedLyricSong(audios[0], audioSelection) : undefined;
+  const archivedSongLyrics = effectiveSong && sourceLyricsRef.current?.digest === effectiveSong.digest ? sourceLyricsRef.current.captions : [];
+  const hasAuthoritativeTranscript = musicVideoLyricsDraft.trim().length > 0 || captionRecords.some((cue) => cue.lyricTextSource || cue.provenance === "REVIEWED_LYRIC");
+  const primarySongRate = editorProject?.primarySongPlaybackRate ?? 1;
+  const selectedAudioDuration = songTimelineDuration(audioSelection.selectedDurationMs, primarySongRate) / 1000;
   const visualDuration = assets.reduce((total, asset) => total + (asset.duration ?? 0), 0);
   const naturalDuration = audioMode === "external" ? selectedAudioDuration : visualDuration;
   const targetDuration = durationMode === "audio"
@@ -1351,7 +1359,34 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     : subtitleCues[0]?.text
       ?? (subtitleSource === "upload" ? "等待上传或粘贴字幕文本" : "等待识别音频内容");
   const transcriptionBusy = transcriptionState === "loading" || transcriptionState === "running";
-  const hasVideoForTranscription = assets.some((asset) => asset.kind === "视频" && asset.file);
+  const recognitionProject = useMemo(() => {
+    if (recognitionSource !== "video") return undefined;
+    if (editorProject?.tracks.some((track) => (track.type === "video" || track.type === "broll") && track.clips.length)) return editorProject;
+    const duration = durationMode === "custom" ? Math.min(targetDuration, visualDuration) : visualDuration;
+    return duration > 0 ? createEditorProject(sourceOrderPlan(assets, duration), [], assets, audioSelection, duration, ratio) : undefined;
+  }, [recognitionSource, editorProject, durationMode, targetDuration, visualDuration, assets, audioSelection, ratio]);
+  const recognitionSegments = useMemo(() => recognitionProject ? projectToMatchSegments(recognitionProject) : [], [recognitionProject]);
+  const videoRecognitionAssets = recognitionSegments.filter((segment) => recognitionProject?.assets.some((asset) => asset.id === segment.assetId && asset.kind === "视频"));
+  const externalRecognitionReady = audioDurationMs > 0 && selectionValidation.valid && !audioSelectionInputError
+    && audios.length > 0 && audios.every((audio) => !!audio.url);
+  const recognitionRange: TranscriptAudioRange | undefined = recognitionSource === "external" && externalRecognitionReady
+    ? { ...audioSelection, identity: "external:" + audios.map((audio) => audio.digest ?? audio.url).join("|"), digest: effectiveSong?.digest }
+    : recognitionSource === "video" && recognitionProject && videoRecognitionAssets.length && videoRecognitionAssets.every((segment) => assets.some((asset) => asset.id === segment.assetId && asset.file))
+      ? { sourceDurationMs: recognitionProject.durationMs, sourceInMs: 0, sourceOutMs: recognitionProject.durationMs,
+          identity: "video:" + JSON.stringify(videoRecognitionAssets.map(({ assetId, start, end, sourceStart, sourceEnd, speedCurve }) =>
+            [assetId, start, end, sourceStart, sourceEnd, speedCurve, assets.find((asset) => asset.id === assetId)?.preview])) }
+      : undefined;
+  const recognitionRevision = recognitionRange && JSON.stringify([recognitionRange.identity, recognitionRange.sourceInMs, recognitionRange.sourceOutMs]);
+  const lastRecognitionRevision = useRef(recognitionRevision);
+  const recognitionChangedAfterStart = useRef(false);
+  useEffect(() => {
+    if (lastRecognitionRevision.current !== recognitionRevision) {
+      lastRecognitionRevision.current = recognitionRevision;
+      recognitionChangedAfterStart.current = true;
+      setListenRequest(null);
+      setRecognitionPlayhead(recognitionRange?.sourceInMs ?? 0);
+    }
+  }, [recognitionRevision, recognitionRange?.sourceInMs]);
   const showAudioRange = externalEnabled && audioDurationMs > 0;
   const workflowStages = useMemo(
     () => stages.map((stage) =>
@@ -1368,7 +1403,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   );
 
   useEffect(() => {
-    if (!audios.length || audioDurationMs <= 0) return;
+    if (!audios.length || audioDurationMs <= 0 || assignedSong !== undefined || missingSavedAudio.length) return;
     setAudioSelection((current) => {
       if (current.sourceDurationMs === audioDurationMs) return current;
       if (current.mode === "full" || current.sourceDurationMs <= 0) {
@@ -1380,7 +1415,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         sourceOutMs: Math.min(current.sourceOutMs, audioDurationMs)
       });
     });
-  }, [audioDurationMs, audios.length]);
+  }, [audioDurationMs, audios.length, assignedSong, missingSavedAudio.length]);
 
   useEffect(() => {
     setAudioStartInput(formatTimeMs(audioSelection.sourceInMs));
@@ -1451,7 +1486,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   useEffect(() => {
     const audio = previewAudioRef.current;
     if (!audio) return;
-    audio.playbackRate = 1;
+    audio.preservesPitch = true;
+    audio.playbackRate = primarySongRate;
     audio.volume = audioMode === "mix" ? musicVolume : 1;
     const pendingSeconds = Math.max(
       0,
@@ -1470,7 +1506,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     } else {
       if (!audio.paused) audio.pause();
     }
-  }, [audioMode, musicVolume, previewAudioIndex, previewPlaying]);
+  }, [audioMode, musicVolume, previewAudioIndex, previewPlaying, primarySongRate]);
 
   useEffect(() => {
     if (!selectionPreviewPlaying) return;
@@ -1495,7 +1531,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       const audio = previewAudioRef.current;
       const timelineSeconds = Math.min(previewDuration,
         audioMode === "external" && audio && !audio.ended && previewElapsedRef.current < selectedAudioDuration
-          ? Math.min(selectedAudioDuration, Math.max(0, audioOffsetBefore(previewAudioIndex) + audio.currentTime - audioSelection.sourceInMs / 1000))
+          ? Math.min(selectedAudioDuration, Math.max(0, (audioOffsetBefore(previewAudioIndex) + audio.currentTime - audioSelection.sourceInMs / 1000) / primarySongRate))
           : previewElapsedRef.current + (now - lastTick) / 1000
       );
       lastTick = now;
@@ -1573,29 +1609,12 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     setPreviewMediaError("");
   }, [previewAsset?.id]);
 
-  const hasVisualTimeline = Boolean(editorProject && visualTimelineClips(editorProject).length);
-  const needsInitialTimeline = needsInitialVisualTimeline(editorProject);
-  const selectedVisualAssets = assets.filter(asset => !excludedInitialAssetIds.has(asset.id));
-  const initialVisualAssets = selectedVisualAssets.filter(asset => asset.preview && asset.file);
-  const hasUnlinkedInitialAssets = selectedVisualAssets.some(asset => !asset.preview || !asset.file);
-  const hasUnlinkedTimelineAssets = Boolean(editorProject && visualTimelineClips(editorProject).some(clip =>
-    !assets.some(asset => asset.id === clip.assetId && asset.kind === clip.kind && asset.preview && asset.file)));
-  const canPrepareEditor = draftLoaded && !mediaImportBusy && !transcriptionBusy && !startingJob
-    && renderState !== "rendering" && jobState !== "processing";
   const canGenerate =
-    canPrepareEditor && initialVisualAssets.length > 0 && !hasUnlinkedInitialAssets &&
+    assets.length > 0 &&
     (audioMode === "external" ? audioDuration > 0 : visualDuration > 0 || assets.some((asset) => asset.kind === "视频" && asset.file)) &&
     (!externalEnabled || !audios.length || (selectionValidation.valid && !audioSelectionInputError)) &&
     (!durationMismatch || durationMismatchConfirmed) &&
-    consent;
-
-  const initialTimelineHint = !draftLoaded || mediaImportBusy
-    ? "正在读取工程或素材，请稍候。"
-    : hasUnlinkedInitialAssets ? "请在添加素材中重新关联勾选素材的原文件。"
-    : !initialVisualAssets.length ? "请选择要加入初始时间线的素材。"
-    : !consent ? "请确认素材使用权。"
-    : transcriptionBusy ? "字幕正在生成，完成后即可进入精剪。"
-    : "请在声音与字幕中检查音频文件、区间与时长。";
+    !transcriptionBusy && !startingJob && renderState !== "rendering" && consent;
 
   const clearRenderedVideo = () => {
     if (renderedVideoUrl) URL.revokeObjectURL(renderedVideoUrl);
@@ -1607,22 +1626,39 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   };
 
   const commitAudioSelection = (nextSelection: AudioSelection) => {
+    if (primarySongRate !== 1) { setNotice("请先撤销歌曲调速，再更改歌曲源区间。"); return; }
     audioRhythmAnalysisRef.current = null;
     const normalized = normalizeAudioSelection(nextSelection);
-    if(editorProject){const next={...editorProject,audioSelection:normalized,updatedAt:new Date().toISOString()};const permission=guardManualTimelineMutationV1({currentProject:editorProject,candidateProject:next,constraintSet:activeConstraintSet??undefined});if(permission.status!=="ALLOWED"){setNotice("当前声音区间受到保护，未更改工程。");return;}setAudioSelection(normalized);setSelectionPreviewPlaying(false);selectionAudioRef.current?.pause();previewAudioRef.current?.pause();setPreviewPlaying(false);setSelectionPlayheadMs(normalized.sourceInMs);setEditorProject(next);clearRenderedVideo();setNotice("声音区间已更新，剪辑与字幕时间码保持不变，请试听核对。");return;}
+    const selectedSong = audios.length === 1 ? selectedLyricSong(audios[0], normalized) : undefined;
+    const currentSource = selectedSong ? captionRecords.filter((cue) => cue.lyricSongDigest === selectedSong.digest) : [];
+    const storedLyrics = selectedSong && sourceLyricsRef.current?.digest === selectedSong.digest
+      && (currentSource.length > 0 || (!captionRecords.length && recognitionSource === "external"))
+      ? sourceLyricsRef.current.captions : undefined;
+    const absoluteLyrics = storedLyrics || currentSource.length ? mergeCurrentSongCaptions(storedLyrics ?? [], currentSource, audioSelection.sourceInMs) : undefined;
+    const keepSourceLyrics = () => {
+      if (!selectedSong || !absoluteLyrics) return;
+      sourceLyricsRef.current = { digest: selectedSong.digest, captions: absoluteLyrics };
+      setSubtitleTimelineBasis("selection");
+    };
+    const rebased = selectedSong && absoluteLyrics ? projectSongCaptions(absoluteLyrics, selectedSong) : undefined;
+    if(editorProject){const next={...editorProject,audioSelection:normalized,captions:rebased??editorProject.captions,updatedAt:new Date().toISOString()};const permission=guardManualTimelineMutationV1({currentProject:editorProject,candidateProject:next,constraintSet:activeConstraintSet??undefined});if(permission.status!=="ALLOWED"){setNotice("当前声音区间受到保护，未更改工程。");return;}keepSourceLyrics();setAudioSelection(normalized);setSelectionPreviewPlaying(false);selectionAudioRef.current?.pause();previewAudioRef.current?.pause();setPreviewPlaying(false);setSelectionPlayheadMs(normalized.sourceInMs);if(rebased){setCaptionRecords(rebased);setSubtitleText(cuesToSrt(rebased));}setEditorProject(next);clearRenderedVideo();setNotice("声音区间已更新，原歌词与源时间已保留，请试听核对。");return;}
 
     setAudioSelection(normalized);
     setSelectionPreviewPlaying(false);
     selectionAudioRef.current?.pause();
     setSelectionPlayheadMs(normalized.sourceInMs);
-    if (audioMode !== "external") {
+    if (audioMode !== "external" && !(audioMode === "mix" && rebased)) {
       previewAudioRef.current?.pause();
       setPreviewPlaying(false);
       setEditorProject((current) => current ? { ...current, audioSelection: normalized } : current);
       clearRenderedVideo();
       return;
     }
-    if (subtitleSource === "auto") {
+    if (rebased) {
+      keepSourceLyrics();
+      setCaptionRecords(rebased);
+      setSubtitleText(cuesToSrt(rebased));
+    } else if (subtitleSource === "auto" && !captionRecords.some((cue) => cue.videoClipId)) {
       setSubtitleText("");
       setCaptionRecords([]);
       setSubtitleName("");
@@ -1634,7 +1670,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setTranscriptionErrorStack("");
       setFailureStage(null);
       setTranscriptionStage("waiting");
-    } else if (subtitleText.trim()) {
+    } else if (subtitleText.trim() && !captionRecords.some((cue) => cue.videoClipId)) {
       const hasTimedCues = subtitleText.includes("-->") || subtitleName.toLowerCase().endsWith(".ass");
       const parsed = subtitleName.toLowerCase().endsWith(".ass")
         ? parseSubtitleFile(subtitleText, subtitleName, Math.max(audioDurationMs, normalized.sourceOutMs)).captions
@@ -1653,6 +1689,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           : parsed
       );
     }
+    if (rebased?.some((cue) => cue.boundaryClipped)) setNotice("音频选区已更新，跨越边界的字幕需要重新核对。");
     setMatchSegments([]);
     setMatchingState("idle");
     setMatchingProgress(0);
@@ -1701,6 +1738,10 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
 
   const restoreRecognizedSubtitles = () => {
     if (!recognizedSubtitleText) return;
+    if (hasAuthoritativeTranscript) {
+      setNotice("已有原稿或已校对的字幕，请在「根据已有文稿校准时间」继续核对。");
+      return;
+    }
     commitCaptionRecords(recognizedCaptionRecords.current);
     setMatchSegments([]);
     setMatchingState("idle");
@@ -1710,9 +1751,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     setNotice("已恢复本次自动识别的原始字幕");
   };
 
-  const downloadSubtitleFile = (cues: TimelineCaption[]) => {
-    if (!cues.length) return;
-    const blob = new Blob([cuesToSrt(cues)], {
+  const downloadSubtitleFile = () => {
+    if (!subtitleCues.length) return;
+    const blob = new Blob([cuesToSrt(subtitleCues)], {
       type: "application/x-subrip;charset=utf-8"
     });
     const url = URL.createObjectURL(blob);
@@ -1724,93 +1765,132 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const importVisualFiles = async (files: File[], target?: { assetId: string; legacyConfirmed: boolean }) => {
-    if (!draftLoaded || !files.length || mediaImportLock.current) return;
-    mediaImportLock.current = true;
-    setMediaImportBusy(true);
-    setMediaImportError("");
-    const projectId = editorProject?.id;
-    const errors: string[] = [];
-    let changed = false;
-    let linkedCount = 0;
-    try {
-      for (const file of files) {
-        let preview: string | undefined;
-        try {
-          const kind = file.type.startsWith("video/") ? "视频"
-            : file.type.startsWith("image/") ? "图片" : null;
-          if (!kind || !file.size || file.size > MAX_EDITOR_MEDIA_BYTES) throw new Error("请选择不超过 2GB 的视频或图片。");
-          preview = URL.createObjectURL(file);
-          const duration = kind === "视频" ? await readMediaDuration(preview, "video") : 4;
-          if (!duration) throw new Error("当前浏览器不支持或无法读取，请使用 MP4（H.264/AAC）、WebM 或受支持的图片。");
-          const mediaIdentity = await identifyLocalMedia(file);
-          if (!mediaLifetime.current || latestMediaState.current.editorProject?.id !== projectId) return;
-          const current = latestMediaState.current;
-          const actual = { name: file.name, kind, durationMs: Math.round(duration * 1000), mediaIdentity } as const;
-          const expected = target
-            ? current.editorProject?.assets.find(asset => asset.id === target.assetId)
-            : findLocalMediaReference(current.editorProject?.assets ?? [], actual);
-          if (target && !expected) throw new Error("当前工程已没有这条素材记录。");
-          if (expected) {
-            validateVisualRelink(expected, actual, target?.legacyConfirmed);
-            const sourceOut = current.editorProject ? visualTimelineClips(current.editorProject)
-              .filter(clip => clip.assetId === expected.id)
-              .reduce((end, clip) => Math.max(end, clip.sourceOutMs), 0) : 0;
-            if (actual.durationMs + 50 < sourceOut) throw new Error("原有片段超出此文件时长，无法关联。");
-          }
-          if (!expected && current.assets.some(asset => !asset.preview && asset.kind === kind && asset.name === file.name)) {
-            throw new Error("该名称对应待关联素材，但内容无法匹配。请在待关联列表中选择原文件。");
-          }
-          const existing = current.assets.find(asset => expected ? asset.id === expected.id
-            : asset.kind === kind && sameLocalMedia(asset.mediaIdentity, mediaIdentity));
-          if (existing?.preview) continue;
-          if (!existing && current.assets.length >= 30) throw new Error("素材库最多保留 30 项。");
-          const asset: Asset = {
-            id: expected?.id ?? existing?.id ?? crypto.randomUUID(),
-            name: expected?.name ?? existing?.name ?? file.name,
-            kind, size: formatSize(file.size), preview, file, mime: file.type, duration, mediaIdentity,
-          };
-          const nextAssets = existing ? current.assets.map(item => item.id === asset.id ? asset : item) : [...current.assets, asset];
-          let nextProject = current.editorProject;
-          if (nextProject && expected && !expected.mediaIdentity) {
-            // Upgrade an explicitly confirmed legacy binding without changing any timeline references.
-            nextProject = { ...nextProject, assets: nextProject.assets.map(item => item.id === expected.id
-              ? { ...item, mediaIdentity } : item) };
-          }
-          latestMediaState.current = { assets: nextAssets, editorProject: nextProject };
-          setAssets(nextAssets);
-          if (nextProject !== current.editorProject) setEditorProject(nextProject);
-          importedObjectUrls.current.add(preview);
-          preview = undefined;
-          changed = true;
-          if (expected) linkedCount++;
-        } catch (error) {
-          errors.push(`${file.name}：${error instanceof Error ? error.message : "无法读取文件。"}`);
-        } finally {
-          if (preview) URL.revokeObjectURL(preview);
-        }
-      }
-      if (!mediaLifetime.current) return;
-      setMediaImportError(errors.join(" "));
-      if (changed) {
-        clearRenderedVideo();
-        if (linkedCount) setNotice(`已恢复 ${linkedCount} 项素材关联，原有剪辑和字幕已保留。`);
-      }
-    } finally {
-      mediaImportLock.current = false;
-      if (mediaLifetime.current) setMediaImportBusy(false);
+  const addFiles = async (files: FileList | File[]) => {
+    const acceptedFiles = Array.from(files)
+      .filter((file) => file.type.startsWith("video/") || file.type.startsWith("image/"));
+    const next = await Promise.all(acceptedFiles.map(async (file) => {
+      const preview = URL.createObjectURL(file);
+      const isVideo = file.type.startsWith("video/");
+      const duration = isVideo ? await readMediaDuration(preview, "video") : 4;
+      return {
+        id: crypto.randomUUID(),
+        name: file.name,
+        kind: isVideo ? ("视频" as const) : ("图片" as const),
+        size: formatSize(file.size),
+        preview,
+        file,
+        mime: file.type,
+        duration,
+        codecStatus: isVideo && !duration ? ("incompatible" as const) : ("ready" as const)
+      };
+    }));
+    if (!next.length) {
+      setNotice("请选择 MP4、MOV、JPG 或 PNG 素材");
+      return;
     }
+    if (transcriptionBusy) stopTranscription(false);
+    setAssets((current) => [...current, ...next].slice(0, 30));
+    setMatchSegments([]);
+    setMatchingState("idle");
+    setMatchingProgress(0);
+    clearRenderedVideo();
+    setJobState("idle");
+    setProgress(0);
+  };
+
+  const relinkVisualFile=async(assetId:string,file:File)=>{
+    const expected=editorProject?.assets.find(a=>a.id===assetId);if(!expected)return;
+    const preview=URL.createObjectURL(file);
+    try{
+      const kind=file.type.startsWith("video/")?"视频":file.type.startsWith("image/")?"图片":undefined;
+      if(!kind)throw new Error("请选择视频或图片文件。");
+      const duration=kind==="视频"?await readMediaDuration(preview,"video"):4;
+      validateVisualRelink(expected,{name:cloud ? expected.name : file.name,kind,durationMs:Math.round((duration??0)*1000)});
+      const saved = cloud?.snapshot.files.visual.find((item) => item.id === assetId);
+      if (saved && await digestSourceFile(file, AbortSignal.timeout(60_000)) !== saved.sha256) throw new Error("文件内容与保存的素材指纹不一致。");
+      if(transcriptionBusy)stopTranscription(false);
+      videoAnalysisAbortRef.current.get(assetId)?.abort();videoAnalysisAbortRef.current.delete(assetId);
+      semanticAnalysisCacheRef.current.invalidateAsset(assetId);visualInsightCacheRef.current.delete(assetId);
+      visualReviewByAsset.current.delete(assetId);
+      setAssets(current=>[...current.filter(a=>a.id!==assetId),{id:assetId,name:expected.name,kind,size:formatSize(file.size),preview,file,mime:file.type,duration:duration??4,codecStatus:"ready"}]);
+      clearRenderedVideo();setNotice("已恢复素材关联，请核对画面。原有剪辑位置和字幕未改变。");
+    }catch(error){URL.revokeObjectURL(preview);setNotice(error instanceof Error?error.message:"无法关联该文件。");}
+  };
+
+  const relinkProjectAudio = async (expected: ProjectFileRef, file: File, secondary = false) => {
+    const candidate = URL.createObjectURL(file);
+    try {
+      if (Math.round((await readMediaDuration(candidate, "audio") ?? 0) * 1000) !== expected.durationMs
+        || await digestSourceFile(file, AbortSignal.timeout(60_000)) !== expected.sha256) {
+        throw new Error("音频内容或时长与保存的素材不一致。");
+      }
+      if (secondary) {
+        const clip = editorProject?.secondaryAudioClips?.find((item) => item.id === expected.id);
+        if (!clip) throw new Error("当前工程中已没有这段辅助音频。");
+        await importSecondaryAudio(clip.id, file, clip.sourceType);
+      } else {
+        const linked: AudioAsset = { id: expected.id, name: expected.name, url: URL.createObjectURL(file),
+          size: formatSize(file.size), duration: expected.durationMs / 1000, digest: expected.sha256 };
+        setAudios((current) => {
+          const byId = new Map(current.map((item) => [item.id, item]));
+          if (byId.has(linked.id)) { URL.revokeObjectURL(linked.url!); return current; }
+          byId.set(linked.id, linked);
+          return [...byId.values()].sort((a, b) => savedAudioFiles.findIndex((item) => item.id === a.id) - savedAudioFiles.findIndex((item) => item.id === b.id));
+        });
+      }
+      clearRenderedVideo();
+      setNotice("已重新关联原音频。");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "无法关联音频。"); }
+    finally { URL.revokeObjectURL(candidate); }
+  };
+
+  const saveCurrentVideoProject = async (title: string) => {
+    if (!visionUserId || !editorProject) throw new Error("请登录并打开要保存的视频工程。");
+    const scope = AbortSignal.timeout(90_000);
+    const visual: ProjectFileRef[] = [];
+    for (const ref of editorProject.assets) {
+      const file = assets.find((asset) => asset.id === ref.id)?.file;
+      const linked = cloud?.snapshot.files.visual.find((item) => item.id === ref.id);
+      if (!file && !linked) throw new Error("保存前请重新关联原始视频和图片。");
+      visual.push({ id: ref.id, name: ref.name, durationMs: ref.durationMs, sha256: file ? await digestSourceFile(file, scope) : linked!.sha256 });
+    }
+    const mainAudio: ProjectFileRef[] = [];
+    if (missingSavedAudio.length) throw new Error("请先重新关联缺失的主音频。");
+    for (const audio of audios) {
+      if (!audio.digest || !audio.url) throw new Error("无法核实主音频文件，请重新关联。");
+      mainAudio.push({ id: audio.id, name: audio.name, durationMs: Math.round(audio.duration * 1000), sha256: audio.digest });
+    }
+    const secondaryAudio: ProjectFileRef[] = [];
+    for (const clip of editorProject.secondaryAudioClips ?? []) {
+      const runtime = secondaryAudioRuntimeRef.current.get(clip.id);
+      const linked = cloud?.snapshot.files.secondaryAudio.find((item) => item.id === clip.id);
+      if (!runtime && !linked) throw new Error("保存前请重新关联辅助音频。");
+      secondaryAudio.push({ id: clip.id, name: clip.name, durationMs: clip.sourceDurationMs,
+        sha256: runtime ? await digestSourceFile(runtime.file, scope) : linked!.sha256 });
+    }
+    const snapshot: SavedVideoProject = {
+      version: 1,
+      timeline: { ...editorProject, title: title.trim(), audioSelection,
+        secondaryAudioClips: (editorProject.secondaryAudioClips ?? []).map((clip) => ({ ...clip, sourceUrl: "" })) },
+      audio: { mode: audioMode, originalVolume, musicVolume },
+      files: { visual, mainAudio, secondaryAudio },
+    };
+    const checked = parseSavedVideoProject(snapshot);
+    if (!checked) throw new Error("工程或媒体关联不完整。请核对视频轨及音频选区后再保存。");
+    const saved = await saveVideoProject({ title, ownerId: visionUserId, project: checked, existing: cloudWork });
+    setCloudWork(saved);
+    setNotice("私有视频工程已保存到「我的作品」。");
   };
 
   const handleMediaChange = (event: ChangeEvent<HTMLInputElement>) => {
-    if (event.target.files) void importVisualFiles(Array.from(event.target.files));
+    if (event.target.files) void addFiles(event.target.files);
     event.target.value = "";
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    void importVisualFiles(Array.from(event.dataTransfer.files));
+    void addFiles(event.dataTransfer.files);
   };
 
   const handleAudio = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -1824,12 +1904,14 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     const next = await Promise.all(files.map(async (file) => {
       const url = URL.createObjectURL(file);
       const duration = await readMediaDuration(url, "audio");
+      const digest = duration ? await digestSourceFile(file, AbortSignal.timeout(30_000)).catch(() => undefined) : undefined;
       return {
         id: crypto.randomUUID(),
         name: file.name,
         size: formatSize(file.size),
         url,
-        duration: duration ?? 0
+        duration: duration ?? 0,
+        digest
       };
     }));
     setAudios((current) => [...current, ...next].slice(0, 10));
@@ -1902,6 +1984,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   };
 
   const handleSubtitleFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    if (primarySongRate !== 1) { setNotice("请先撤销歌曲调速，再导入原歌曲时间码。"); event.target.value = ""; return; }
     const file = event.target.files?.[0];
     if (!file) return;
     try {
@@ -1909,13 +1992,26 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       const parsed = parseSubtitleFile(
         text,
         file.name,
-        audioMode === "external" && audioDurationMs > 0 ? audioDurationMs : 86_400_000,
+        editorProject && recognitionSource === "external" && audioDurationMs > 0 ? audioDurationMs : 86_400_000,
       ).captions;
-      const selected = audioMode === "external" && audioSelection.mode === "range"
-        ? cropAndRebaseCaptions(parsed, audioSelection.sourceInMs, audioSelection.sourceOutMs)
-        : parsed;
-      if (!selected.length) throw new Error("字幕时间不在当前音频范围内。");
+      if (!editorProject && recognitionSource === "external" && audioDurationMs > 0
+        && audioSelection.mode === "full" && parsed.some((cue) => cue.endMs > audioDurationMs)) {
+        throw new Error("字幕超出歌曲原始时长，未导入或改写时间码。请核对 SRT。");
+      }
+      const source = effectiveSong && recognitionSource === "external" ? parsed.map((cue) => ({
+        ...cue, lyricSongDigest: effectiveSong.digest, lyricTextSource: "USER_ORIGINAL" as const, lyricTimingSource: "IMPORTED" as const,
+      })) : undefined;
+      const selected = source && effectiveSong ? projectSongCaptions(source, effectiveSong)
+        : recognitionSource === "external" && audioSelection.mode === "range"
+          ? cropAndRebaseCaptions(parsed, audioSelection.sourceInMs, audioSelection.sourceOutMs) : parsed;
+      if (!selected.length && !source) throw new Error("字幕时间不在当前音频范围内。");
       if(editorProject&&selected.some(c=>c.startMs<0||c.endMs>editorProject.durationMs))throw new Error("字幕超出当前成片时长，未改写时间码。请先调整时间线后再导入。");
+      if (editorProject) {
+        const permission = guardManualTimelineMutationV1({ currentProject: editorProject, candidateProject: { ...editorProject, captions: selected },
+          constraintSet: activeConstraintSet ?? undefined });
+        if (permission.status !== "ALLOWED") throw new Error("当前字幕受到保护，原字幕未更改。");
+      }
+      if (effectiveSong && source) sourceLyricsRef.current = { digest: effectiveSong.digest, captions: source };
       setSubtitleName(file.name);
       setSubtitleText(text);
       setCaptionRecords(selected);
@@ -1925,7 +2021,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setTranscriptionProgress(100);
       setTranscriptionError("");
       setTranscriptionStage("success");
-      if(editorProject){const permission=guardManualTimelineMutationV1({currentProject:editorProject,candidateProject:{...editorProject,captions:selected},constraintSet:activeConstraintSet??undefined});if(permission.status!=="ALLOWED")throw new Error("当前字幕受到保护，原字幕未更改。");commitCaptionRecords(selected);clearRenderedVideo();setNotice("字幕已导入，时间码保持不变。");return;}
+      if(editorProject){commitCaptionRecords(selected);clearRenderedVideo();setNotice("字幕已导入，原始时间码已保留。");return;}
       setMatchSegments([]);
       setMatchingState("idle");
       setJobState("idle");
@@ -1945,18 +2041,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     videoAnalysisAbortRef.current.get(id)?.abort();
     videoAnalysisAbortRef.current.delete(id);
     semanticAnalysisCacheRef.current.invalidateAsset(id);
+    visualReviewByAsset.current.delete(id);
     visualInsightCacheRef.current.delete(id);
     setAssets((current) => {
       const item = current.find((asset) => asset.id === id);
-      if (item?.preview) {
-        URL.revokeObjectURL(item.preview);
-        importedObjectUrls.current.delete(item.preview);
-      }
-      if (editorProject?.assets.some(asset => asset.id === id)) {
-        return current.map(asset => asset.id === id ? {
-          ...asset, preview: undefined, file: undefined, semanticTopic: undefined, semanticScore: undefined,
-        } : asset);
-      }
+      if (item?.preview) URL.revokeObjectURL(item.preview);
       return current.filter((asset) => asset.id !== id);
     });
     setMatchSegments([]);
@@ -1965,10 +2054,10 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   };
 
   const loadDemo = () => {
-    if (editorProject || mediaImportBusy) return;
     videoAnalysisAbortRef.current.forEach((controller) => controller.abort());
     videoAnalysisAbortRef.current.clear();
     semanticAnalysisCacheRef.current.clear();
+    visualReviewByAsset.current.clear();
     visualInsightCacheRef.current.clear();
     audioRhythmAnalysisRef.current = null;
     setAssets([
@@ -2034,6 +2123,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       ? selectionPlayheadMs
       : audioSelection.sourceInMs;
     const position = locateAudioAt(sourceMs / 1000);
+    setListenRequest(null);
     selectionPendingSourceMsRef.current = sourceMs;
     setSelectionAudioIndex(position.index);
     setSelectionPlayheadMs(sourceMs);
@@ -2124,14 +2214,15 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       previewAudioRef.current?.pause();
       return;
     }
-    const audioPosition = locateAudioAt(audioSelection.sourceInMs / 1000 + seconds);
+    const audioPosition = locateAudioAt(audioSelection.sourceInMs / 1000 + seconds * primarySongRate);
     previewPendingSourceMsRef.current = Math.round(
-      (audioSelection.sourceInMs / 1000 + seconds) * 1000
+      (audioSelection.sourceInMs / 1000 + seconds * primarySongRate) * 1000
     );
     setPreviewAudioIndex(audioPosition.index);
     const audio = previewAudioRef.current;
     if (audio && previewAudioIndex === audioPosition.index) {
-      audio.playbackRate = 1;
+      audio.preservesPitch = true;
+      audio.playbackRate = primarySongRate;
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         audio.currentTime = Math.min(Math.max(0, audio.duration - 0.01), audioPosition.offset);
       }
@@ -2170,36 +2261,184 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     syncPreviewMedia(next, previewPlaying);
   };
 
-  const extractVideoSpeech = async (asset: Asset) => {
-    if (!asset.file) throw new Error(`请重新关联视频“${asset.name}”。`);
-    if (asset.file.size > 750 * 1024 * 1024) throw new Error(`“${asset.name}”超过浏览器提取上限 750 MB，请先拆分视频。`);
+  const loadFfmpeg = async () => {
+    if (ffmpegRef.current?.loaded) return ffmpegRef.current;
+    const { FFmpeg } = await import("@ffmpeg/ffmpeg");
+    const ffmpeg = ffmpegRef.current ?? new FFmpeg();
+    if (!ffmpegRef.current) {
+      ffmpeg.on("progress", ({ progress: value }) => {
+        setConversionProgress(Math.min(99, Math.max(1, Math.round(value * 100))));
+      });
+      ffmpegRef.current = ffmpeg;
+    }
+    if (!ffmpeg.loaded) {
+      const providers = [
+        "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm",
+        "https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm",
+      ];
+      const fetchCore = async (url: string, type: string, signal: AbortSignal) => {
+        const response = await fetch(url, { signal });
+        if (!response.ok) throw new Error("FFmpeg 核心下载失败");
+        const bytes = await response.arrayBuffer();
+        return new Blob([bytes], { type });
+      };
+      for (const provider of providers) {
+        let coreURL: string | undefined;
+        let wasmURL: string | undefined;
+        try {
+          const signal = AbortSignal.timeout(30_000);
+          const [core, wasm] = await Promise.all([
+            fetchCore(provider + "/ffmpeg-core.js", "text/javascript", signal),
+            fetchCore(provider + "/ffmpeg-core.wasm", "application/wasm", signal),
+          ]);
+          coreURL = URL.createObjectURL(core);
+          wasmURL = URL.createObjectURL(wasm);
+          await ffmpeg.load({ coreURL, wasmURL }, { signal: AbortSignal.timeout(15_000) });
+          return ffmpeg;
+        } catch {
+          ffmpeg.terminate();
+        } finally {
+          if (coreURL) URL.revokeObjectURL(coreURL);
+          if (wasmURL) URL.revokeObjectURL(wasmURL);
+        }
+      }
+      throw new Error("无法加载浏览器转码核心。请检查网络，或先将视频转换为 H.264 MP4 后重新上传。");
+    }
+    return ffmpeg;
+  };
+
+  const transcodeAsset = async (asset: Asset) => {
+    if (!asset.file || asset.kind !== "视频") return asset;
+    if (asset.file.size > 750 * 1024 * 1024) {
+      throw new Error(`${asset.name} 超过 750 MB，浏览器内存不足以安全转码，请先压缩或拆分素材。`);
+    }
+    setAssets((current) => current.map((item) =>
+      item.id === asset.id ? { ...item, codecStatus: "converting" } : item
+    ));
+    setConversionProgress(1);
+    const ffmpeg = await loadFfmpeg();
+    const { fetchFile } = await import("@ffmpeg/util");
+    const extension = asset.name.split(".").pop()?.replace(/[^a-z0-9]/gi, "").toLowerCase() || "mp4";
+    const inputName = `input-${asset.id}.${extension}`;
+    const outputName = `output-${asset.id}.mp4`;
     try {
-      if (!asset.duration) throw new Error("无法确定视频时长。");
-      return await decodeVideoSpeechPcm(asset.file, asset.duration);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new TranscriptionFailure(
-        "audio-decode", "preparing-audio",
-        `无法提取“${asset.name}”的原声：${detail} 请尝试 MP4（H.264/AAC）、WebM（VP8/VP9 + Opus）或上传独立音频。`,
-        { cause: error }
-      );
+      await ffmpeg.writeFile(inputName, await fetchFile(asset.file));
+      const exitCode = await ffmpeg.exec([
+        "-i", inputName,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
+        "-c:a", "aac",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        outputName
+      ]);
+      if (exitCode !== 0) throw new Error("转码器未能完成该视频");
+      const data = await ffmpeg.readFile(outputName);
+      const bytes = data instanceof Uint8Array ? data : new TextEncoder().encode(data);
+      const transferableBytes = new Uint8Array(bytes.byteLength);
+      transferableBytes.set(bytes);
+      const convertedBlob = new Blob([transferableBytes.buffer], { type: "video/mp4" });
+      const preview = URL.createObjectURL(convertedBlob);
+      const duration = await readMediaDuration(preview, "video");
+      if (!duration) {
+        URL.revokeObjectURL(preview);
+        throw new Error("转码后仍无法读取视频轨道");
+      }
+      if (asset.preview) URL.revokeObjectURL(asset.preview);
+      return {
+        ...asset,
+        name: asset.name.replace(/\.[^.]+$/, "") + "-网页兼容.mp4",
+        size: formatSize(convertedBlob.size),
+        preview,
+        file: new File([convertedBlob], outputName, { type: "video/mp4" }),
+        mime: "video/mp4",
+        duration,
+        codecStatus: "ready" as const
+      };
+    } finally {
+      try {
+        await ffmpeg.deleteFile(inputName);
+        await ffmpeg.deleteFile(outputName);
+      } catch {
+        // Temporary files may not exist if decoding failed early.
+      }
     }
   };
 
-  const transcribeVideoSpeech = async (runToken: number) => {
-    const assertCurrent = () => {
-      if (runToken !== transcriptionRunTokenRef.current) throw new DOMException("音频识别已取消", "AbortError");
+  const ensurePlayableAssets = async () => {
+    let prepared = [...assets];
+    const incompatible = prepared.filter((asset) =>
+      asset.kind === "视频" && asset.codecStatus === "incompatible"
+    );
+    for (const asset of incompatible) {
+      try {
+        const converted = await transcodeAsset(asset);
+        prepared = prepared.map((item) => item.id === asset.id ? converted : item);
+        setAssets(prepared);
+      } catch (error) {
+        setAssets((current) => current.map((item) =>
+          item.id === asset.id ? { ...item, codecStatus: "error" } : item
+        ));
+        throw error;
+      }
+    }
+    setConversionProgress(incompatible.length ? 100 : 0);
+    return prepared;
+  };
+
+  const extractVideoSpeech = async (asset: Asset) => {
+    if (!asset.file) throw new Error(`请重新关联视频“${asset.name}”。`);
+    if (asset.file.size > 750 * 1024 * 1024) throw new Error(`“${asset.name}”超过浏览器提取上限 750 MB，请先拆分视频。`);
+    if (asset.preview?.startsWith("blob:")) {
+      try { return await decodeAudioToMono16k(asset.preview); }
+      catch { /* Some containers need the existing FFmpeg demuxer. */ }
+    }
+    const ffmpeg = await loadFfmpeg();
+    const prefix = `speech-${crypto.randomUUID()}`;
+    const input = `${prefix}.video`;
+    const output = `${prefix}.pcm`;
+    let missingAudioTrack = false;
+    const onLog = ({ message }: { message: string }) => {
+      if (message.includes("matches no streams") && message.includes("0:a:0")) missingAudioTrack = true;
     };
-    if (activeConstraintSet?.activeConstraints.length) {
+    ffmpeg.on("log", onLog);
+    try {
+      await ffmpeg.writeFile(input, new Uint8Array(await asset.file.arrayBuffer()));
+      const status = await ffmpeg.exec([
+        "-copyts", "-start_at_zero", "-i", input, "-map", "0:a:0", "-vn",
+        "-af", "aresample=16000:async=1:first_pts=0", "-ac", "1",
+        "-t", String(asset.duration), "-c:a", "pcm_f32le", "-f", "f32le", output,
+      ], 120_000);
+      if (missingAudioTrack) return null;
+      if (status !== 0) throw new Error("浏览器 FFmpeg 无法解码该视频的音轨。");
+      const bytes = await ffmpeg.readFile(output);
+      if (typeof bytes === "string" || !bytes.byteLength || bytes.byteLength % 4) throw new Error("提取的 PCM 音频无效。");
+      return new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new TranscriptionFailure("audio-decode", "preparing-audio", `无法提取“${asset.name}”的原声：${detail}`, { cause: error });
+    } finally {
+      ffmpeg.off("log", onLog);
+      await Promise.allSettled([input, output].map((file) => ffmpeg.deleteFile(file)));
+    }
+  };
+
+  const transcribeVideoSpeech = async (runToken: number, alignTranscript = false) => {
+    const assertCurrent = () => {
+      if (recognitionChangedAfterStart.current || runToken !== transcriptionRunTokenRef.current) throw new DOMException("音频识别已取消", "AbortError");
+    };
+    if (!alignTranscript && activeConstraintSet?.activeConstraints.length) {
       throw new TranscriptionFailure("result-format", "preparing-audio", "当前工程有已确认的保护约束，请先解除保护再重新识别字幕。");
     }
-    const prepared = assets.filter(asset => asset.preview && !excludedInitialAssetIds.has(asset.id));
+    const prepared = await ensurePlayableAssets();
     assertCurrent();
     const visualLength = prepared.reduce((total, asset) => total + (asset.duration ?? 0), 0);
     const initialDuration = durationMode === "custom" ? Math.min(targetDuration, visualLength) : visualLength;
-    const project = editorProject && visualTimelineClips(editorProject).length
+    const project = editorProject?.tracks.some((track) => (track.type === "video" || track.type === "broll") && track.clips.length)
       ? editorProject
-      : createEditorProject(sourceOrderPlan(prepared, initialDuration), [], assets, audioSelection, initialDuration, ratio);
+      : createEditorProject(sourceOrderPlan(prepared, initialDuration), [], prepared, audioSelection, initialDuration, ratio);
     const clips = project.tracks.filter((track) => track.type === "video" || track.type === "broll")
       .flatMap((track) => track.clips);
     const segments = projectToMatchSegments(project);
@@ -2208,20 +2447,25 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     const noTrack: string[] = [];
     let silentTracks = 0;
     for (const assetId of assetIds) {
-      const asset = assets.find((item) => item.id === assetId);
+      const asset = prepared.find((item) => item.id === assetId);
       if (!asset) throw new Error("请重新关联时间线中的视频素材后再识别。");
+      if (alignTranscript && (asset.duration ?? 0) * 1000 > LYRIC_ALIGNMENT_LIMITS.durationMs) throw new Error("单个视频原声超过 5 分钟，请分段校准。");
       setTranscriptionStage("preparing-audio");
       const extraction = videoAudioQueueRef.current.then(() => {
         assertCurrent();
         return extractVideoSpeech(asset);
       });
       videoAudioQueueRef.current = extraction.catch(() => undefined);
-      const samples = await extraction;
+      const sourceSamples = await extraction;
       assertCurrent();
-      if (!samples) {
+      if (!sourceSamples) {
         noTrack.push(asset.name);
         continue;
       }
+      const assetClips = clips.filter((clip) => clip.assetId === assetId);
+      const sourceStartMs = Math.min(...assetClips.map((clip) => clip.sourceInMs));
+      const sourceEndMs = Math.max(...assetClips.map((clip) => clip.sourceOutMs));
+      const samples = sourceSamples.subarray(sourceStartMs * 16, sourceEndMs * 16);
       if (!samples.some((value) => Math.abs(value) > 0.0025)) {
         silentTracks++;
         continue;
@@ -2232,17 +2476,23 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       const inputStart = Math.min(samples.length, Math.max(0, (firstActivity?.startMs ?? 0) - 150) * 16);
       const input = new Float32Array(samples.length - inputStart + 16_000);
       input.set(samples.subarray(inputStart));
-      const offsetMs = Math.round(inputStart / 16);
+      const offsetMs = sourceStartMs + Math.round(inputStart / 16);
       const recognize = async (retry: boolean) => {
         setTranscriptionStage("loading-model");
         const result = await requestTranscription(
           input.slice(),
-          retry || transcriptionQuality === "accurate" ? "Xenova/whisper-base" : "Xenova/whisper-tiny",
+          retry || alignTranscript || transcriptionQuality === "accurate" ? "Xenova/whisper-base" : "Xenova/whisper-tiny",
           medicalTerms.trim() ? `医学术语：${medicalTerms.trim()}` : "",
           retry,
+          alignTranscript ? "word" : undefined,
         );
         assertCurrent();
         setTranscriptionStage("timestamping");
+        if (alignTranscript) return (result.chunks ?? []).flatMap(({ text, timestamp }, index) => {
+          const [start, end] = timestamp ?? [];
+          return text?.trim() && typeof start === "number" && typeof end === "number" && Number.isFinite(start) && Number.isFinite(end) && end > start
+            ? [{ id: "word-" + index, text, startMs: Math.round(start * 1000) + offsetMs, endMs: Math.round(end * 1000) + offsetMs }] : [];
+        });
         return videoTranscriptionSegments(result, Math.round(input.length / 16)).map((cue) => ({
           ...cue,
           startMs: cue.startMs + offsetMs,
@@ -2256,10 +2506,10 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         if (!(error instanceof TranscriptionFailure) || error.code !== "result-format") throw error;
         cues = await recognize(true);
       }
-      for (const clip of clips.filter((item) => item.assetId === assetId)) {
+      for (const clip of assetClips) {
         for (const cue of cues) {
           const mapped = placeVideoCaption(cue, clip);
-          if (!mapped) continue;
+          if (!mapped || (alignTranscript && mapped.boundaryClipped)) continue;
           const boundaries = [...new Set([mapped.startMs, mapped.endMs, ...clips.flatMap((item) => [item.timelineStartMs, item.timelineEndMs])
             .filter((time) => time > mapped.startMs && time < mapped.endMs)])].sort((a, b) => a - b);
           for (let index = 1; index < boundaries.length; index++) {
@@ -2280,6 +2530,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         : "当前视频片段没有可用的带时间码字幕。可以跳过字幕继续剪辑。");
     }
     captions.sort((a, b) => a.startMs - b.startMs);
+    if (alignTranscript) return captions;
     const simplified = await simplifyWhisperCaptions(captions);
     assertCurrent();
     setEditorProject({ ...project, captions: simplified, updatedAt: new Date().toISOString() });
@@ -2289,7 +2540,208 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     return simplified;
   };
 
+  const decodeSelectedAudio = async (selection: Pick<AudioSelection, "sourceInMs" | "sourceOutMs">, assertCurrent: () => void,
+    limits?: Parameters<typeof decodeAudioToMono16k>[1]) => {
+    const tracks = audios;
+    if (!tracks.length || tracks.some((audio) => !audio.url)) {
+      throw new TranscriptionFailure(
+        "audio-unreadable",
+        "preparing-audio",
+        "没有可读取的音频文件；Blob 地址可能已失效，请重新上传音频。"
+      );
+    }
+    const decodedTracks: Float32Array[] = [];
+    for (let index = 0; index < tracks.length; index += 1) {
+      const audio = tracks[index];
+      if (!audio.url) continue;
+      setTranscriptionProgress(3 + Math.round(((index + 1) / tracks.length) * 7));
+      try {
+        decodedTracks.push(await decodeAudioToMono16k(audio.url, limits));
+      } catch (error) {
+        throw new TranscriptionFailure(
+          "audio-decode",
+          "preparing-audio",
+          `无法解码音频“${audio.name}”，请使用有效的 WAV、MP3 或 M4A 文件。`,
+          { cause: error }
+        );
+      }
+      assertCurrent();
+    }
+
+    const totalSamples = decodedTracks.reduce((sum, samples) => sum + samples.length, 0);
+    if (!totalSamples) {
+      throw new TranscriptionFailure(
+        "audio-empty",
+        "preparing-audio",
+        "音频解码后没有PCM采样数据。"
+      );
+    }
+    const combined = new Float32Array(totalSamples);
+    let writeOffset = 0;
+    decodedTracks.forEach((samples) => {
+      combined.set(samples, writeOffset);
+      writeOffset += samples.length;
+    });
+
+    const selectionStartSample = Math.min(
+      combined.length,
+      Math.max(0, Math.round(selection.sourceInMs / 1000 * 16000))
+    );
+    const selectionEndSample = Math.min(
+      combined.length,
+      Math.max(selectionStartSample + 1, Math.round(selection.sourceOutMs / 1000 * 16000))
+    );
+    const selectedSamples = combined.slice(selectionStartSample, selectionEndSample);
+    if (!selectedSamples.length) {
+      throw new TranscriptionFailure(
+        "audio-empty",
+        "preparing-audio",
+        "所选音频区间没有PCM采样数据。"
+      );
+    }
+    return { selectedSamples, tracks };
+  };
+
+  const alignLocalTranscript = async (range: TranscriptAudioRange, phrases: readonly string[], signal: AbortSignal) => {
+    if (transcriptionBusy || activeTranscriptionRequestRef.current) throw new Error("本地识别正在进行。");
+    if (range.sourceOutMs <= range.sourceInMs || range.sourceOutMs - range.sourceInMs > LYRIC_ALIGNMENT_LIMITS.durationMs) {
+      throw new Error("请使用不超过 5 分钟的有效音频区间。");
+    }
+    recognitionChangedAfterStart.current = false;
+    const runToken = ++transcriptionRunTokenRef.current;
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+    const stop = () => { if (transcriptionRunTokenRef.current === runToken) stopTranscription(false, false); };
+    bounded.addEventListener("abort", stop, { once: true });
+    const previous = transcriptionState;
+    setTranscriptionState("loading");
+    setTranscriptionStage("preparing-audio");
+    setTranscriptionProgress(4);
+    try {
+      bounded.throwIfAborted();
+      const assertCurrent = () => {
+        bounded.throwIfAborted();
+        if (recognitionChangedAfterStart.current || runToken !== transcriptionRunTokenRef.current) throw new DOMException("音源已变化", "AbortError");
+      };
+      const simplify = (await import("opencc-js/t2cn")).Converter({ from: "t", to: "cn" });
+      assertCurrent();
+      if (videoTranscription) {
+        const observations = await transcribeVideoSpeech(runToken, true);
+        assertCurrent();
+        return alignPlainLyrics(phrases, { chunks: observations.map((cue) => ({
+          text: cue.text, timestamp: [cue.startMs / 1000, cue.endMs / 1000],
+        })) }, range.sourceOutMs, simplify);
+      }
+      const { selectedSamples: samples } = await decodeSelectedAudio(range, assertCurrent, { signal: bounded,
+        maxBytes: LYRIC_ALIGNMENT_LIMITS.fileBytes, maxDurationMs: LYRIC_ALIGNMENT_LIMITS.durationMs });
+      const durationMs = Math.min(range.sourceOutMs - range.sourceInMs, Math.round(samples.length / 16));
+      // Keep reference lyrics out of the acoustic decoder. Timestamp evidence must arise from audio.
+      setTranscriptionStage("loading-model");
+      const output = await requestTranscription(samples.slice(), "Xenova/whisper-base", "", false, "word");
+      if (runToken !== transcriptionRunTokenRef.current) throw new DOMException("歌曲分析已取消", "AbortError");
+      bounded.throwIfAborted();
+      setTranscriptionStage("timestamping");
+      assertCurrent();
+      const wordRows = alignPlainLyrics(phrases, output, durationMs, simplify);
+      const anchored = wordRows.filter((row) => row.startMs !== null).length;
+      const toSource = (rows: ReturnType<typeof alignPlainLyrics>) => rows.map((row) => ({
+        ...row,
+        startMs: row.startMs === null ? null : row.startMs + range.sourceInMs,
+        endMs: row.endMs === null ? null : row.endMs + range.sourceInMs,
+        ...(row.evidence ? { evidence: { ...row.evidence, words: row.evidence.words.map((word) => ({
+          ...word, startMs: word.startMs + range.sourceInMs, endMs: word.endMs + range.sourceInMs,
+        })) } } : {}),
+      }));
+      if (anchored * 2 >= phrases.length) return toSource(wordRows);
+      const windows = lyricRecognitionWindows(detectLyricSpeechRegions(samples), durationMs);
+      const chunks = [];
+      for (const region of windows) {
+        bounded.throwIfAborted();
+        if (runToken !== transcriptionRunTokenRef.current) throw new DOMException("歌曲分析已取消", "AbortError");
+        const windowAudio = samples.slice(region.startMs * 16, region.endMs * 16);
+        const result = await requestTranscription(windowAudio, "Xenova/whisper-base", "", false, "phrase");
+        const chunk = recognizedLyricWindow(result, region);
+        if (chunk) chunks.push(chunk);
+      }
+      assertCurrent();
+      const windowRows = alignPlainLyrics(phrases, { chunks }, durationMs, simplify);
+      return toSource(windowRows.filter((row) => row.startMs !== null).length > anchored ? windowRows : wordRows);
+    } catch (error) {
+      if (bounded.reason instanceof DOMException && bounded.reason.name === "TimeoutError") throw new Error("本地歌曲分析超时，请分段校准。");
+      throw error;
+    } finally {
+      bounded.removeEventListener("abort", stop);
+      if (runToken === transcriptionRunTokenRef.current) {
+        setTranscriptionState(previous);
+        setTranscriptionProgress(previous === "ready" ? 100 : 0);
+        setTranscriptionStage(previous === "ready" ? "success" : "waiting");
+      }
+    }
+  };
+
+  const applyReviewedLyrics = (sourceCaptions: TimelineCaption[], song: SelectedLyricSong, replaceExisting: boolean) => {
+    if (primarySongRate !== 1) throw new Error("请先撤销歌曲调速，再应用原歌曲歌词时间。");
+    if (recognitionSource !== "external" || audios.length !== 1 || audios[0].id !== song.id || audios[0].url !== song.url || audios[0].digest !== song.digest
+      || effectiveSong?.revision !== song.revision) throw new Error("当前歌曲或音频选区已变化。");
+    const captions = projectSongCaptions(sourceCaptions, song);
+    if (captionRecords.length && !replaceExisting) throw new Error("请确认是否替换现有字幕。");
+    if (editorProject) {
+      if (editorProject.captions.some((cue) => cue.videoClipId) || captions.some((cue) => cue.endMs > editorProject.durationMs)) {
+        throw new Error("当前有绑定画面的字幕，或歌词超出成片时长。");
+      }
+      const permission = guardManualTimelineMutationV1({ currentProject: editorProject,
+        candidateProject: { ...editorProject, captions }, constraintSet: activeConstraintSet ?? undefined });
+      if (permission.status !== "ALLOWED") throw new Error("现有字幕受到保护。");
+    }
+    const previous = sourceLyricsRef.current?.digest === song.digest ? sourceLyricsRef.current.captions : [];
+    const unused = previous.filter((cue) => (cue.lyricSourceEndMs ?? cue.endMs) <= song.sourceInMs || (cue.lyricSourceStartMs ?? cue.startMs) >= song.sourceOutMs);
+    const outside = unused.map((cue) => sourceCaptions.some((item) => item.id === cue.id)
+      ? { ...cue, id: cue.id + "-source-" + (cue.lyricSourceStartMs ?? cue.startMs) } : cue);
+    sourceLyricsRef.current = { digest: song.digest, captions: [...outside, ...sourceCaptions] };
+    commitCaptionRecords(captions);
+    if (!editorProject) setEditorProject(createEditorProject([], captions, assets, audioSelection, song.durationMs / 1000, ratio));
+    setRecognizedSubtitleText("");
+    setSubtitleName("已校对原稿.srt");
+    setSubtitleTimelineBasis("selection");
+    clearRenderedVideo();
+  };
+
+  const applyReviewedTranscript = (sourceCaptions: TimelineCaption[], range: TranscriptAudioRange, replaceExisting: boolean) => {
+    if (!recognitionRange || recognitionRange.identity !== range.identity || recognitionRange.sourceInMs !== range.sourceInMs
+      || recognitionRange.sourceOutMs !== range.sourceOutMs) throw new Error("识别音源或选区已变化，请核对。");
+    if (recognitionSource === "external" && range.digest && effectiveSong) {
+      applyReviewedLyrics(sourceCaptions, effectiveSong, replaceExisting);
+      return;
+    }
+    if (captionRecords.length && !replaceExisting) throw new Error("请确认是否替换现有字幕。");
+    const project = recognitionSource === "video" ? recognitionProject : editorProject;
+    const captions = projectSongCaptions(sourceCaptions, range).map((cue) => {
+      if (recognitionSource !== "video") return cue;
+      const clip = matchSegmentAt(recognitionSegments, cue.startMs / 1000);
+      return clip?.id && clip.end * 1000 >= cue.endMs ? { ...cue, videoClipId: clip.id } : cue;
+    });
+    if (project && captions.some((cue) => cue.endMs > project.durationMs)) throw new Error("原稿字幕超出成片时长。");
+    if (editorProject && guardManualTimelineMutationV1({ currentProject: editorProject,
+      candidateProject: { ...editorProject, captions }, constraintSet: activeConstraintSet ?? undefined }).status !== "ALLOWED") {
+      throw new Error("现有字幕受到保护。");
+    }
+    commitCaptionRecords(captions);
+    if (recognitionSource === "video" && project) {
+      setEditorProject({ ...project, captions, updatedAt: new Date().toISOString() });
+      setMatchSegments(recognitionSegments);
+    } else if (!editorProject) {
+      setEditorProject(createEditorProject([], captions, assets, audioSelection, (range.sourceOutMs - range.sourceInMs) / 1000, ratio));
+    }
+    setRecognizedSubtitleText("");
+    setSubtitleName("已校对原稿.srt");
+    setSubtitleTimelineBasis("selection");
+    clearRenderedVideo();
+  };
+
   const transcribeAudio = async () => {
+    if (primarySongRate !== 1) { setNotice("请先撤销歌曲调速，再识别原歌曲字幕。"); return captionRecords; }
+    if (!recognitionRange) throw new Error("请先选择可用的识别音源。");
+    if (hasAuthoritativeTranscript) throw new Error("已有原稿或已校对字幕，请使用「根据已有文稿校准时间」。");
+    recognitionChangedAfterStart.current = false;
     if (activeTranscriptionRequestRef.current) stopTranscription(false);
     const runToken = ++transcriptionRunTokenRef.current;
     audioRhythmAnalysisRef.current = null;
@@ -2315,69 +2767,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         clearRenderedVideo();
         return captions;
       }
-      const tracks = audios.filter((audio) => Boolean(audio.url));
-      if (!tracks.length) {
-        throw new TranscriptionFailure(
-          "audio-unreadable",
-          "preparing-audio",
-          "没有可读取的音频文件；Blob 地址可能已失效，请重新上传音频。"
-        );
-      }
-      const transcriptionModel = transcriptionQuality === "accurate"
-        ? "Xenova/whisper-base"
-        : "Xenova/whisper-tiny";
-
-      const decodedTracks: Float32Array[] = [];
-      for (let index = 0; index < tracks.length; index += 1) {
-        const audio = tracks[index];
-        if (!audio.url) continue;
-        setTranscriptionProgress(3 + Math.round(((index + 1) / tracks.length) * 7));
-        try {
-          decodedTracks.push(await decodeAudioToMono16k(audio.url));
-        } catch (error) {
-          throw new TranscriptionFailure(
-            "audio-decode",
-            "preparing-audio",
-            `无法解码音频“${audio.name}”，请使用有效的 WAV、MP3 或 M4A 文件。`,
-            { cause: error }
-          );
-        }
-        if (runToken !== transcriptionRunTokenRef.current) {
-          throw new DOMException("音频识别已取消", "AbortError");
-        }
-      }
-
-      const totalSamples = decodedTracks.reduce((sum, samples) => sum + samples.length, 0);
-      if (!totalSamples) {
-        throw new TranscriptionFailure(
-          "audio-empty",
-          "preparing-audio",
-          "音频解码后没有PCM采样数据。"
-        );
-      }
-      const combined = new Float32Array(totalSamples);
-      let writeOffset = 0;
-      decodedTracks.forEach((samples) => {
-        combined.set(samples, writeOffset);
-        writeOffset += samples.length;
+      const { selectedSamples, tracks } = await decodeSelectedAudio(audioSelection, () => {
+        if (recognitionChangedAfterStart.current || runToken !== transcriptionRunTokenRef.current) throw new DOMException("音频识别已取消", "AbortError");
       });
-
-      const selectionStartSample = Math.min(
-        combined.length,
-        Math.max(0, Math.round(audioSelection.sourceInMs / 1000 * 16000))
-      );
-      const selectionEndSample = Math.min(
-        combined.length,
-        Math.max(selectionStartSample + 1, Math.round(audioSelection.sourceOutMs / 1000 * 16000))
-      );
-      const selectedSamples = combined.slice(selectionStartSample, selectionEndSample);
-      if (!selectedSamples.length) {
-        throw new TranscriptionFailure(
-          "audio-empty",
-          "preparing-audio",
-          "所选音频区间没有PCM采样数据。"
-        );
-      }
       // postMessage transfers and detaches selectedSamples.buffer. Capture the
       // exact integer duration before handing ownership to the worker.
       const recognizedDurationMs = Math.round(selectedSamples.length / 16000 * 1000);
@@ -2394,12 +2786,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         // not change the established transcription or caption-timing behavior.
         audioRhythmAnalysisRef.current = null;
       }
-      const prompt = [
-        referenceTranscript.trim(),
-        medicalTerms.trim()
-          ? `医学术语：${medicalTerms.trim()}`
-          : ""
-      ].filter(Boolean).join("\n");
+      const prompt = medicalTerms.trim() ? `医学术语：${medicalTerms.trim()}` : "";
+      const transcriptionModel = transcriptionQuality === "accurate" ? "Xenova/whisper-base" : "Xenova/whisper-tiny";
       setTranscriptionStage("loading-model");
       let result = await requestTranscription(
         selectedSamples.slice(),
@@ -2459,9 +2847,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setTranscriptionProgress(97);
       const simplified = await simplifyWhisperCaptions(wordTimedCaptions);
       if (runToken !== transcriptionRunTokenRef.current) throw new DOMException("音频识别已取消", "AbortError");
-      const captions = referenceTranscript.trim()
-        ? applyReferenceTranscript(simplified, referenceTranscript)
-        : simplified;
+      if (recognitionChangedAfterStart.current) throw new DOMException("音源已变化", "AbortError");
+      const captions = effectiveSong ? simplified.map((cue) => ({ ...cue, lyricSongDigest: effectiveSong.digest,
+        lyricSourceStartMs: cue.startMs + audioSelection.sourceInMs, lyricSourceEndMs: cue.endMs + audioSelection.sourceInMs })) : simplified;
       if (!captions.length) {
         throw new TranscriptionFailure(
           "result-format",
@@ -2489,44 +2877,30 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         assets,
         audioSelection,
         recognizedDurationMs / 1000,
-        ratio, fillMode === "居中留黑边" ? "contain" : "cover"
+        ratio
       ));
       clearRenderedVideo();
       return captions;
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
-        if (runToken === transcriptionRunTokenRef.current) setTranscriptionStage("cancelled");
+        if (runToken === transcriptionRunTokenRef.current) { setTranscriptionState("idle"); setTranscriptionStage("cancelled"); }
         throw error;
       }
       if (runToken !== transcriptionRunTokenRef.current) throw new DOMException("音频识别已取消", "AbortError");
-      const errorRecord = error && typeof error === "object"
-        ? error as { name?: unknown; message?: unknown; stack?: unknown }
-        : undefined;
-      const errorMessage = errorRecord?.message;
-      const detail = typeof errorMessage === "string" && errorMessage.trim()
-        ? `${typeof errorRecord?.name === "string" && errorRecord.name ? `${errorRecord.name}: ` : ""}${errorMessage}`
-        : typeof error === "string" && error.trim()
-          ? error
-          : (() => {
-              try {
-                return error && typeof error === "object"
-                  ? JSON.stringify(error) || "未知错误"
-                  : String(error || "未知错误");
-              } catch {
-                return String(error || "未知错误");
-              }
-            })();
+      const detail = error instanceof Error
+        ? error.message
+        : "未知错误";
       const stage = error instanceof TranscriptionFailure
         ? error.stage
-        : transcriptionStageRef.current;
+        : transcriptionStage;
       setTranscriptionState("error");
       setTranscriptionProgress(0);
       setTranscriptionError(detail);
       setFailureStage(stage);
       setTranscriptionStage("error");
       setTranscriptionErrorStack(
-        process.env.NODE_ENV !== "production" && typeof errorRecord?.stack === "string"
-          ? errorRecord.stack
+        process.env.NODE_ENV !== "production" && error instanceof Error
+          ? error.stack ?? ""
           : ""
       );
       console.error("[MedClip ASR]", {
@@ -2850,6 +3224,24 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             videoAnalysisAbortRef.current.set(asset.id, controller);
             let classifiedFrames = 0;
             try {
+              if (CLIP_TEST_ENABLED && analysisOnly) {
+                const revision = visualRevision(asset, true);
+                if (!revision) continue;
+                const analyzed = await analyzeVideoForVisualReview({
+                  source: { assetId: asset.id, name: asset.name, kind: "video", sourceUrl: asset.preview, assetDurationMs },
+                  revision, detailedSampling, signal: controller.signal,
+                  labelMap: new Map(visualTopics.map((topic) => [topic.label, topic.title])),
+                  classifyFrame: (sample) => requestImageClassification(sample.image, visualTopics.map((topic) => topic.label)),
+                });
+                controller.signal.throwIfAborted();
+                visualReviewByAsset.current.set(asset.id, analyzed);
+                semanticAnalysisCacheRef.current.invalidateAsset(asset.id);
+                if (analyzed.semantic) {
+                  semanticAnalysisCacheRef.current.set(analyzed.semantic.analysis);
+                  usedVisionModel = true;
+                }
+                continue;
+              }
               const result = await analyzeVideoAssetTwoStage({
                 assetId: asset.id,
                 assetDurationMs,
@@ -2978,18 +3370,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     return plan;
   };
 
-  const startJob = async (manualOnly = false, rebuild = false) => {
-    if (!canPrepareEditor || startingEditor.current) return;
-    if (manualOnly && editorProject && !needsInitialTimeline && !rebuild) {
-      setFlowStage("finish");
-      setEditorOpen(true);
-      return;
-    }
+  const startJob = async (manualOnly=false) => {
     if (!canGenerate) {
-      setNotice(initialTimelineHint);
+      setNotice("请检查素材、音频模式及素材使用权");
       return;
     }
-    startingEditor.current = true;
     setStartingJob(true);
     try {
       setPreviewPlaying(false);
@@ -2999,9 +3384,10 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       previewAudioRef.current?.pause();
       pauseSelectionPreview();
       clearRenderedVideo();
-      const preparedAssets = initialVisualAssets;
+      setNotice("正在校验视频编码并建立音频时间轴");
+      const preparedAssets = await ensurePlayableAssets();
       let cues = captionRecords;
-      if (!manualOnly && audioMode === "external" && subtitleSource === "auto" && !cues.length && transcriptionState !== "error") {
+      if (!manualOnly && audioMode === "external" && subtitleSource === "auto" && recognitionMethod === "automatic" && !cues.length && transcriptionState !== "error") {
         try {
           cues = await transcribeAudio();
         } catch (error) {
@@ -3010,9 +3396,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         }
       }
       const sourceDuration = preparedAssets.reduce((total, asset) => total + (asset.duration ?? 0), 0);
-      const initializingEmptyTimeline = manualOnly && !hasVisualTimeline;
-      const projectDuration = initializingEmptyTimeline ? Math.max(1, sourceDuration)
-        : audioMode === "external" ? targetDuration
+      const projectDuration = audioMode === "external" ? targetDuration
         : Math.max(1, durationMode === "custom" ? Math.min(targetDuration, sourceDuration) : sourceDuration);
       const targetDurationMs = Math.round(projectDuration * 1000);
       const timelineCues = cues
@@ -3027,28 +3411,12 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       let nextProject = createEditorProject(
         plan,
         audioMode === "external" ? timelineCues.filter((cue) => !cue.videoClipId) : timelineCues,
-        assets,
+        preparedAssets,
         audioSelection,
         projectDuration,
-        ratio, fillMode === "居中留黑边" ? "contain" : "cover"
+        ratio
       );
-      if (initializingEmptyTimeline && editorProject) {
-        const assetsById = new Map(editorProject.assets.map(asset => [asset.id, asset]));
-        for (const asset of nextProject.assets) assetsById.set(asset.id, asset);
-        nextProject = {
-          ...editorProject,
-          assets: [...assetsById.values()],
-          tracks: editorProject.tracks.some(track => track.id === "video-main")
-            ? editorProject.tracks.map(track => track.id === "video-main" ? { ...track, clips: nextProject.tracks[1].clips } : track)
-            : [...editorProject.tracks, nextProject.tracks[1]],
-          durationMs: Math.max(editorProject.durationMs, nextProject.durationMs),
-          visualTimelineInitialized: true,
-          updatedAt: nextProject.updatedAt,
-        };
-      }
-      if (editorProject && audioMode !== "external" && !initializingEmptyTimeline) {
-        nextProject = remapVideoCaptions(editorProject, nextProject);
-      }
+      if (editorProject && audioMode !== "external") nextProject = remapVideoCaptions(editorProject, nextProject);
       setEditorAIUndoProject(null);
       setEditorProject(nextProject);
       syncCaptionRecordsFromProject(nextProject);
@@ -3068,7 +3436,6 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setNotice(message);
     } finally {
       setStartingJob(false);
-      startingEditor.current = false;
     }
   };
 
@@ -3132,14 +3499,31 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     setSecondaryAudioSources({});
   }, [editorProject]);
 
+  const rememberOutputRatio = (value: OutputAspectRatio) => {
+    setInitialRatio(value);
+    if (!cloud) window.localStorage.setItem("medclip-editor-output-ratio-v1", value);
+  };
+
+  const changeOutputRatio = (value: OutputAspectRatio) => {
+    if (ratio === value || renderState === "rendering") return;
+    if (editorProject) {
+      const updated = { ...editorProject, ratio: value, updatedAt: new Date().toISOString() };
+      if (guardManualTimelineMutationV1({ currentProject: editorProject, candidateProject: updated, constraintSet: activeConstraintSet ?? undefined }).status !== "ALLOWED") {
+        setNotice("画幅更改与当前保护约束冲突。"); return;
+      }
+      setEditorProject(updated);
+    }
+    rememberOutputRatio(value);
+    clearRenderedVideo();
+  };
+
   const handleEditorProjectChange = (nextProject: EditorProject) => {
+    if (nextProject.ratio !== ratio && isOutputAspectRatio(nextProject.ratio)) rememberOutputRatio(nextProject.ratio);
     setEditorProject(nextProject);
-    const canvasOnly = Boolean(editorProject && isCanvasOnlyChange(editorProject,nextProject));
-    canvasChangeRef.current = canvasOnly;
-    setRatio(nextProject.ratio);
+    if (nextProject.primarySongAssetId !== undefined) setAudioSelection(nextProject.audioSelection);
     setBlockedExplanationResult(null);
     setSelectedProtectionClauseId(null);
-    if (creativeIntentSession.intent && !canvasOnly) {
+    if (creativeIntentSession.intent) {
       invalidateCreativeIntent(requirements, "项目、媒体或时间线已变化，请重新分析并确认保护范围。");
     }
     setMatchSegments(projectToMatchSegments(nextProject));
@@ -3170,6 +3554,13 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setNotice("请先生成并确认剪辑预览");
       return;
     }
+    if (cloud && (missingSavedAudio.length || editorProject?.tracks.some((track) => (track.type === "video" || track.type === "broll")
+      && track.clips.some((clip) => !assets.some((asset) => asset.id === clip.assetId && asset.preview)))
+      || editorProject?.secondaryAudioClips?.some((clip) => !secondaryAudioSources[clip.id]))) {
+      setRenderState("error");
+      setRenderError("请在添加素材中重新关联原文件后再导出。");
+      return;
+    }
     if (!uploadedPreviewAssets.length) {
       setRenderState("error");
       setRenderError("没有可用于合成的真实视频或图片，请上传本地素材后重试。");
@@ -3180,35 +3571,34 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       setRenderError("当前工程锁定了讲话内容，请保留其音轨后再导出。");
       return;
     }
+    if (typeof assignedSong === "string" && !assignedSongReady) {
+      setRenderState("error");
+      setRenderError("已审核的歌曲文件当前不可用，无法按原音轨导出。");
+      return;
+    }
     const audioTracks = externalEnabled ? audios.filter((audio) => Boolean(audio.url)) : [];
     const exportDuration = (editorProject?.durationMs ?? Math.round(targetDuration * 1000)) / 1000;
-    if ((audioMode === "external" || audioMode === "mix") && audioTracks.length && editorProject) {
-      const visualEndMs = Math.max(0, ...projectToMatchSegments(editorProject).map((segment) => segment.end * 1_000));
-      const emptyPictureTailMs = editorProject.durationMs - visualEndMs;
-      if (emptyPictureTailMs > 50) {
-        setRenderState("error");
-        setRenderError(
-          `当前画面在 ${formatTimeMs(visualEndMs)} 结束，所选${audioMode === "external" ? "独立音频" : "背景音乐"}仍需播放至 ${formatTimeMs(editorProject.durationMs)}；继续导出会出现 ${formatTimeMs(emptyPictureTailMs)} 的空画面尾段。音频未被裁剪。请缩短音频区间或补充/延长画面后重试。`,
-        );
-        return;
-      }
-    }
-    if (originalEnabled && editorProject) {
-      const exportPlan = projectToMatchSegments(editorProject);
-      const hasUnsupportedSlowOriginalAudio = exportPlan.some((segment) => (
-        segment.speedCurve?.some((point) => point.rate < 0.5 - 0.0001) ?? false
-      ));
-      if (hasUnsupportedSlowOriginalAudio) {
-        setRenderState("error");
-        setRenderError("原声变速导出当前仅验证 0.5×–4×。包含低于 0.5× 的速度区间时会安全拒绝导出；请调整速度，或在允许的保护约束下选择独立音频或静音模式。");
-        return;
-      }
-    }
     if (audioMode === "external" && !audioTracks.length) {
       setRenderState("error");
       setRenderError("没有可用于合成的真实旁白文件，请上传本地音频后重试。");
       return;
     }
+    const exportPlan = editorProject ? projectToMatchSegments(editorProject) : matchSegments;
+    const visibleSpans = exportVisibleSpans(exportPlan, exportDuration);
+    const continuousVideo = visibleSpans.length > 0 && visibleSpans.every((span) => span.index !== -1);
+    const useTimestampedSongExport = continuousVideo && audioMode === "external" && audioTracks.length === 1
+      && songTimelineDuration(audioSelection.selectedDurationMs, primarySongRate) === Math.round(exportDuration * 1000)
+      && !editorProject?.secondaryAudioClips?.length;
+    const useTimestampedExport = useTimestampedSongExport || (continuousVideo && audioMode === "silent");
+    if (primarySongRate !== 1 && !useTimestampedSongExport) {
+      setRenderState("error"); setRenderError("歌曲倍速需要连续视频和独立音轨，已阻止实时录制。"); return;
+    }
+    if (!useTimestampedExport && (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream)) {
+      setRenderState("error");
+      setRenderError("当前浏览器不支持本地视频合成，请使用最新版 Chrome 或 Edge。");
+      return;
+    }
+
     if (captionTimelineHasOverlap(editorProject?.captions ?? subtitleCues)) {
       setRenderState("error");
       setRenderError("字幕存在重叠，原文和时码已保留，请在精剪中核对后导出。");
@@ -3224,8 +3614,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     if (renderedVideoUrl) URL.revokeObjectURL(renderedVideoUrl);
     setRenderedVideoUrl("");
 
-    let outputSize;
-    try { outputSize = outputCanvasSize(editorProject?.ratio ?? ratio); } catch(e) {setRenderState("error");setRenderError((e as Error).message);return;}
+    const outputSize = outputCanvasSize(ratio);
     const canvas = document.createElement("canvas");
     canvas.width = outputSize.width;
     canvas.height = outputSize.height;
@@ -3239,12 +3628,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     context.imageSmoothingEnabled = true;
     context.imageSmoothingQuality = "high";
 
-    // The exact PTS exporter is the default for this isolated candidate. Its
-    // errors are terminal for this export attempt; never fall back to the
-    // known real-time MediaRecorder path with cut-point gaps.
-    if (typeof window !== "undefined") {
+    if (useTimestampedExport || (process.env.NODE_ENV !== "production" && process.env.NEXT_PUBLIC_MEDCLIP_EXACT_EXPORT_TEST === "1")) {
       try {
-        const plan = editorProject ? projectToMatchSegments(editorProject) : matchSegments;
+        const plan = exportPlan;
         const protectedSpans = speechProtected && editorProject ? deriveProtectedTimelineAnnotationsV1({
           project: editorProject, intent: creativeIntentSession.intent,
           constraintSet: activeConstraintSet ?? undefined, confirmedBindings: creativeIntentSession.confirmedBindings,
@@ -3262,6 +3648,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         const blob = await renderTimelineExport({
           canvas, segments:plan, assets:uploadedPreviewAssets, duration:exportDuration, mode:audioMode,
           videoVolume, musicVolume, externalUrls:audioTracks.map(audio => audio.url!), selection:audioSelection, secondary,
+          requireContinuousSong: useTimestampedSongExport, requireContinuousVideo: useTimestampedExport, songPlaybackRate: primarySongRate,
           protectedRanges:protectedSpans.map(span => ({start:span.timelineStart/1000,end:span.timelineEnd/1000,sourceAssetId:span.sourceAssetId})),
           extraFrameTimes:(editorProject?.captions ?? subtitleCues).flatMap(cue => [cue.startMs/1000,cue.endMs/1000]),
           sourceTime:(index,time) => matchSegmentSourceTime(plan[index],time),
@@ -3290,8 +3677,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       } catch (error) {
         if (renderCancelRef.current) {setRenderState("idle");setRenderProgress(0);setNotice("完整视频生成已取消");return;}
         const message=error instanceof Error ? error.message : "完整视频生成失败";
-        const safeMessage=`${message}\n精确导出未成功；为避免已知切点问题，本次没有回退到实时录制路径。`;
-        setRenderError(safeMessage);setRenderState("error");setNotice(safeMessage);
+        setRenderError(message);setRenderState("error");setNotice(message);
       }
       return;
     }
@@ -3336,7 +3722,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         throw new Error("上传的素材无法被浏览器解码，请使用 MP4（H.264）或 JPG/PNG。");
       }
 
-      const renderPlan = editorProject ? projectToMatchSegments(editorProject) : matchSegments;
+      const renderPlan = exportPlan;
       const trackPresence = new Map<string, boolean | undefined>();
       const videoHasAudio = (resource: VisualResource) => {
         if (!trackPresence.has(resource.asset.id)) {
@@ -3669,9 +4055,14 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           if (!recorder || recorder.state === "inactive") { reject(new Error("浏览器提前结束了录制。")); return; }
           const wallElapsed = (now - wallStart) / 1000;
           const elapsed = includeAudio ? renderClock.currentTime - audioStartAt : wallElapsed;
-          if (!renderCancelRef.current && (now - lastRenderTick > 250 || document.hidden
-            || (includeAudio && Math.abs(elapsed - wallElapsed) > 0.16))) {
-            reject(new Error("浏览器未能连续合成，请保持此页面在前台并重试。"));
+          const frameGapMs = now - lastRenderTick;
+          const clockSkewMs = Math.abs(elapsed - wallElapsed) * 1000;
+          if (!renderCancelRef.current && (frameGapMs > 250 || document.hidden
+            || (includeAudio && clockSkewMs > 160))) {
+            const reason = document.hidden ? "页面处于后台" : frameGapMs > 250
+              ? `帧回调间隔 ${Math.round(frameGapMs)} ms（上限 250 ms）`
+              : `音频与页面时钟偏差 ${Math.round(clockSkewMs)} ms（上限 160 ms）`;
+            reject(new Error(`连续合成在 ${Math.max(0, wallElapsed).toFixed(3)} 秒停止：${reason}。请检查浏览器运行状态后重试。`));
             return;
           }
           lastRenderTick = now;
@@ -3878,6 +4269,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
   const currentVideoSemanticEvidence = (project: EditorProject) =>
     collectCurrentVideoEvidence(semanticAnalysisCacheRef.current, project.assets);
 
+  const currentVisualRevisions = () => new Map(assets.flatMap((asset) => {
+    const revision = visualRevision(asset);
+    return revision ? [[asset.id, revision] as const] : [];
+  }));
+
   const generateLocalVisualProposal = async () => {
     if(!CLIP_TEST_ENABLED||!editorProject)return;
     if(activeConstraintSet && (creativeIntentSession.status!=="READY_TO_PLAN"||!creativeIntentSession.proposalContext)){
@@ -3887,7 +4283,16 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     try{
       await analyzeAndMatch(editorProject.captions,assets,true);
       const selected=visualCaptionId || editorProject.captions[0]?.id;
-      const result=generateEditorProposal({project:editorProject,videoAnalyses:currentVideoSemanticEvidence(editorProject),
+      const revisions = currentVisualRevisions();
+      const visualAnalyses = editorProject.assets.flatMap((asset) => {
+        const session = visualReviewByAsset.current.get(asset.id);
+        return session?.semantic && session.evidence.assetRevision === revisions.get(asset.id) ? [session.semantic.analysis] : [];
+      });
+      const result=generateEditorProposal({project:editorProject,videoAnalyses:visualAnalyses,
+        visualReview: {
+          revisions,
+          evidenceByAsset: new Map([...visualReviewByAsset.current].map(([id, result]) => [id, result.evidence])),
+        },
         captionConcepts:deriveEditorCaptionConceptsV1(editorProject.captions),captionScopeIds:selected?[selected]:[],
         ...(activeConstraintSet&&creativeIntentSession.proposalContext?{constraintSet:activeConstraintSet,constraintContext:creativeIntentSession.proposalContext}:{}),
         ...(creativeIntentSession.ledger?{sessionDecisionLedger:creativeIntentSession.ledger}:{})});
@@ -4030,22 +4435,16 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         }))
         .filter((line) => line.endMs > line.startMs);
       const pastedLines = musicVideoLyricsDraft.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-      const usingSessionEvidence = pastedLines.length === 0 && sessionCaptions.length > 0;
-      const lyricLines = usingSessionEvidence
-        ? sessionCaptions
-        : pastedLines.map((text, index) => ({
-            id: `user-lyric-${index + 1}`,
-            text,
-            semanticTags: topicsForText(text).map(({ topic }) => topic.title),
-          }));
+      if (pastedLines.length) { setNotice("无时间码歌词请在「视频画面理解」中匹配画面。使用时间码歌词时，请先导入字幕。"); return; }
+      const usingSessionEvidence = sessionCaptions.length > 0;
       const rhythm = audioRhythmAnalysisRef.current;
       const rhythmMatchesDuration = rhythm?.sourceDurationMs === durationMs;
       const sourceId = rhythmMatchesDuration ? rhythm.sourceId : selectedAudio.id;
       const musicSegments = segmentMusicForVideoLinkage({
         sourceId,
         durationMs,
-        lyrics: lyricLines,
-        ...(usingSessionEvidence ? { lyricTimingProvenance: "SESSION_EVIDENCE" as const } : pastedLines.length ? { lyricTimingProvenance: "USER_LYRICS_DISTRIBUTED" as const } : {}),
+        lyrics: sessionCaptions,
+        ...(usingSessionEvidence ? { lyricTimingProvenance: "SESSION_EVIDENCE" as const } : {}),
         ...(rhythmMatchesDuration ? { rhythm } : {}),
       });
       const videoAssetIds = new Set(editorProject.assets.filter((asset) => asset.kind === "视频").map((asset) => asset.id));
@@ -4129,6 +4528,118 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     }
   };
 
+
+
+  const generateSemanticReorder = (matches: readonly MatchedVideoHit[], requirement: string, cueIds?: readonly string[], lyricClips?: readonly LyricClipSelection[], coverage?: LyricsCoverageRequest) => {
+    if (!consent) throw new Error("请先在添加素材中确认视频与音频的使用权。");
+    if ((coverage?.library ?? matches.map(({ video }) => video)).some((video) => !frameVisionAssets.some((asset) =>
+      asset.id === video.assetId && asset.preview === video.sourceUrl && Math.round((asset.duration ?? 0) * 1000) === video.durationMs))) {
+      throw new Error("素材已变化，请重新匹配。");
+    }
+    if (audios.length > 1 || audioMode === "mix" || (typeof assignedSong === "string" && !assignedSongReady)) {
+      throw new Error("当前有其他独立音频或混音，或原歌曲文件已不可用。请先核对声音来源。");
+    }
+    if (coverage && (!effectiveSong || audioMode !== "external")) throw new Error("请先在「声音与字幕」确认独立歌曲和所选区间。");
+    const project = editorProject ?? {
+      ...createEditorProject([], captionRecords, assets, coverage ? audioSelection : createFullAudioSelection(0),
+        Math.max(1, ...captionRecords.map((cue) => cue.endMs / 1000)), ratio),
+      primarySongAssetId: null,
+    };
+    const audio = audios[0];
+    const attachSong = Boolean(audio && (project.audioSelection.sourceDurationMs === 0 || (coverage && project.primarySongAssetId === null)));
+    const existingSong = Boolean(audio && audioMode === "external" && project.audioSelection.sourceDurationMs > 0);
+    if ((audio && !attachSong && !existingSong) || (cueIds && (!audio || cueIds.length !== matches.length))) {
+      throw new Error("歌曲或歌词时间轴与当前工程不匹配，请先核对声音来源与 SRT。");
+    }
+    let song: SongBinding | undefined;
+    if (coverage && effectiveSong) {
+      const { sourceDurationMs, sourceInMs, sourceOutMs } = effectiveSong;
+      song = { audioId: effectiveSong.id, sourceUrl: effectiveSong.url, name: effectiveSong.name, digest: effectiveSong.digest,
+        durationMs: effectiveSong.durationMs, range: { sourceDurationMs, sourceInMs, sourceOutMs }, revision: effectiveSong.revision, timing: [] };
+    } else if (audio) {
+      if (!audio.url || !audio.duration || audioSelection.mode !== "full") {
+        throw new Error("整段排序需要完整歌曲。若已选择局部音频，请使用歌词动作方案。");
+      }
+      song = { audioId: audio.id, sourceUrl: audio.url, name: audio.name, digest: audio.digest, durationMs: Math.round(audio.duration * 1000),
+        timing: (cueIds ?? []).map((cueId, i) => ({ cueId, assetId: matches[i].video.assetId })) };
+    }
+    const context = { project, requirement, ownerUserId: visionUserId, attachSong, fromLibrary: !editorProject,
+      protectedProject: !!activeConstraintSet, externalAudio: audioMode === "external" };
+    if (lyricClips && !song) throw new Error("局部歌词同步需要完整的原歌曲。");
+    const result = coverage && song ? planLyricsCoverageTimeline({ ...context, request: coverage, song })
+      : lyricClips && song ? planLyricTimeline({ ...context, selections: lyricClips, song })
+      : planSemanticTimeline({ ...context, matches, song });
+    setCollaborativeOptionSet(null);
+    setSelectedCollaborativeOptionId(null);
+    setReviewedPlanEvidence(null);
+    setReviewedEvidenceProposal(null);
+    setProposalStaleMessage(null);
+    setProposalError(null);
+    setProposalReviewError(null);
+    setEditorProposal(result.status === "READY" ? result.proposal : null);
+    setEditorProposalReview(result.status === "READY" ? createHumanReviewState(result.proposal) : null);
+    if (coverage && result.status === "READY") requestAnimationFrame(() => planReviewRegion.current?.focus());
+    return result.status === "NO_OP" ? "NO_OP：当前顺序已满足要求。" : "已生成待审核时间线方案，请在下方审核。";
+  };
+
+  const prefillVisualSplit = (candidate: VisualMatchCandidate) => {
+    if (!frameVisionAsset || !currentFrameVisionEvidence || candidate.assetId !== frameVisionAsset.id
+      || candidate.requestId !== currentFrameVisionEvidence.requestId
+      || candidate.sourceAssetDigest !== currentFrameVisionEvidence.sourceAssetDigest) return;
+    const clip = editorProject?.tracks.find((track) => track.type === "video" && !track.locked)?.clips.find((item) =>
+      item.assetId === frameVisionAsset.id && item.sourceInMs < candidate.cutMs && item.sourceOutMs > candidate.cutMs);
+    const form = confirmedVisualSplitForm.current;
+    if (!clip || !form) {
+      setNotice("请先将当前视频加入时间线，并保留覆盖建议位置的片段。");
+      return;
+    }
+    timedVisualCandidate.current = candidate.timedSegments ? candidate : null;
+    const values = { confirmedRequirement: candidate.requirement, aStart: clip.sourceInMs, aEnd: candidate.cutMs,
+      bStart: candidate.cutMs, bEnd: clip.sourceOutMs };
+    for (const [name, value] of Object.entries(values)) {
+      const field = form.elements.namedItem(name);
+      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) field.value = String(value);
+    }
+    if (editorProposal?.confirmedVisualSplit) setProposalStaleMessage("候选范围已更新，请重新确认并生成建议。");
+    setAiTool("request");
+    const details = form.closest("details");
+    if (details) details.open = true;
+    window.requestAnimationFrame(() => form.scrollIntoView({ block: "nearest" }));
+  };
+
+  const generateConfirmedVisualSplit = (form: HTMLFormElement) => {
+    if (!editorProject || !currentFrameVisionEvidence) return;
+    setProposalError(null);
+    setProposalReviewError(null);
+    try {
+      const values = new FormData(form);
+      const number = (name: string) => Number(values.get(name) || Number.NaN);
+      const result = planConfirmedVisualSplit({
+        project: editorProject,
+        evidence: currentFrameVisionEvidence,
+        requirement: String(values.get("confirmedRequirement") ?? ""),
+        ranges: [{ startMs: number("aStart"), endMs: number("aEnd") }, { startMs: number("bStart"), endMs: number("bEnd") }],
+        constraintSet: activeConstraintSet ?? undefined,
+        timedSegments: timedVisualCandidate.current?.assetId === currentFrameVisionEvidence.assetId
+          && timedVisualCandidate.current.requestId === currentFrameVisionEvidence.requestId ? timedVisualCandidate.current.timedSegments : undefined,
+      });
+      setCollaborativeOptionSet(null);
+      setSelectedCollaborativeOptionId(null);
+      setEditorProposal(result);
+      setEditorProposalReview(result ? createHumanReviewState(result) : null);
+      setReviewedPlanEvidence(null);
+      setReviewedEvidenceProposal(null);
+      setProposalStaleMessage(null);
+      if (!result) setNotice("NO_OP：两个片段已按确认范围相接，时间线无需修改。");
+    } catch (error) {
+      if (editorProposal?.confirmedVisualSplit) {
+        setEditorProposal(null);
+        setEditorProposalReview(null);
+      }
+      setProposalError({ status: "SOURCE_RANGE_UNSUPPORTED", message: error instanceof Error ? error.message : "分割范围无法核验。" });
+    }
+  };
+
   const handleProposalReviewDecision = (decision: HumanReviewDecision) => {
     if (!editorProposal || !editorProposalReview) return;
     setProposalReviewError(null);
@@ -4137,7 +4648,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         editorProposal,
         editorProposalReview,
         decision,
-        editorProposal.proposalId.startsWith("reference-style-proposal-v1-")
+        editorProposal.confirmedVisualSplit || editorProposal.semanticReorder || editorProposal.proposalId.startsWith("reference-style-proposal-v1-")
           ? editorProject ?? editorProposal.trustedPreExecutionProject
           : editorProposal.trustedPreExecutionProject,
       );
@@ -4150,13 +4661,40 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     }
   };
 
-  const executeApprovedProposal = () => {
-    if (!editorProject || !editorProposal || !editorProposalReview) return;
+  const executingProposal = useRef(false);
+  const speedExecutionContext = [editorProject, editorProposal, editorProposalReview, assets, audios, audioSelection, ratio, captionRecords, activeConstraintSet, consent, proposalStaleMessage];
+  const currentSpeedExecutionContext = useRef(speedExecutionContext);
+  currentSpeedExecutionContext.current = speedExecutionContext;
+  const executeApprovedProposal = async () => {
+    if (!editorProposal || !editorProposalReview || executingProposal.current) return;
+    const base = editorProject ?? (editorProposal.semanticReorder?.assembly?.fromLibrary ? editorProposal.trustedPreExecutionProject : null);
+    if (!base) { setProposalReviewError("工程状态已变化，请重新生成建议。"); return; }
+    executingProposal.current = true;
     setProposalExecutionBusy(true);
     setProposalReviewError(null);
     try {
       const isReferenceStyle = editorProposal.proposalId.startsWith("reference-style-proposal-v1-");
-      if (!isReferenceStyle && planGenerationMode === "MULTI_OPTION") {
+      const split = editorProposal.confirmedVisualSplit;
+      if (split && (proposalStaleMessage || !visualSplitEvidenceIsCurrent(split, currentFrameVisionEvidence)
+        || editorProposal.constraintSet?.constraintFingerprint !== activeConstraintSet?.constraintFingerprint)) {
+        throw new Error("当前需求、素材、真实观察或保护范围已变化，请重新核定范围并审核。");
+      }
+      const reorder = editorProposal.semanticReorder;
+      const song = reorder?.song;
+      const attaching = Boolean(reorder?.assembly?.bindings.song);
+      const audioChanged = song?.revision ? audioMode !== "external" || effectiveSong?.revision !== song.revision || effectiveSong.url !== song.sourceUrl
+        : song ? (!attaching && audioMode !== "external") || audios.length !== 1 || audios[0]?.id !== song.audioId
+        || audios[0]?.url !== song.sourceUrl || audioDurationMs !== song.durationMs
+        || (attaching && (audioSelection.mode !== "full" || audioMode === "mix")) : audios.length > 0 || audioMode === "mix";
+      const blankDraftChanged = !editorProject && (base.ratio !== ratio || JSON.stringify(base.captions) !== JSON.stringify(captionRecords));
+      const participatingVideos = reorder?.assembly?.coveragePlan?.clips.map(({ video }) => video) ?? reorder?.matches.map(({ video }) => video) ?? [];
+      if (reorder && (!consent || blankDraftChanged || proposalStaleMessage || activeConstraintSet || audioChanged
+        || reorder.ownerUserId !== visionUserId || participatingVideos.some((video) =>
+          !frameVisionAssets.some((asset) => asset.id === video.assetId && asset.preview === video.sourceUrl
+            && Math.round((asset.duration ?? 0) * 1000) === video.durationMs)))) {
+        throw new Error("排序依据、音频或保护范围已变化，请重新匹配再审核。");
+      }
+      if (!split && !reorder && !isReferenceStyle && planGenerationMode === "MULTI_OPTION") {
         if (!collaborativeOptionSet || !creativeIntentSession.proposalContext || !creativeIntentSession.feasibilityReport) {
           throw new Error("多方案上下文已失效，请重新生成并选择剪辑方案。");
         }
@@ -4165,15 +4703,24 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           selectedOptionId: selectedCollaborativeOptionId,
           proposal: editorProposal,
           review: editorProposalReview,
-          currentProject: editorProject,
+          currentProject: base,
           currentConstraintContext: creativeIntentSession.proposalContext,
           currentFeasibilityReport: creativeIntentSession.feasibilityReport,
         });
       }
+      if (song?.playbackRate && song.range && editorProposalReview.entries.every(entry => entry.status === "ACCEPTED")) {
+        const changed = () => speedExecutionContext.some((value, i) => value !== currentSpeedExecutionContext.current[i]);
+        const size = outputCanvasSize(ratio);
+        await preflightRetimedSong(song.sourceUrl, song.range, songTimelineDuration(song.durationMs, song.playbackRate), song.playbackRate,
+          size.width, size.height, changed);
+        if (changed()) throw new Error("预检期间工程或审核状态已改变，未执行歌曲调速。");
+      }
       const result = executeReviewedProposal({
         proposal: editorProposal,
         review: editorProposalReview,
-        currentProject: editorProject,
+        currentProject: base,
+        ...(reorder?.assembly ? { currentAssemblyAssetIds: [...frameVisionAssets.map(({ id }) => id), ...audios.map(({ id }) => id)] } : {}),
+        ...(editorProposal.planEvidence.visualBoundaryEvidence ? { visualRevisions: currentVisualRevisions() } : {}),
         executionUpdatedAt: new Date().toISOString(),
       });
       if (result.sessionDecisionLedger) {
@@ -4187,20 +4734,20 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         setEditorRepairReview(null);
         setEditorRepairResult(null);
         if (result.execution && referenceStyleAnalysis?.status === "READY") {
-          const preDurations = editorProject.tracks.flatMap((track) => track.clips).sort((a, b) => a.timelineStartMs - b.timelineStartMs).map((clip) => clip.timelineEndMs - clip.timelineStartMs);
+          const preDurations = base.tracks.flatMap((track) => track.clips).sort((a, b) => a.timelineStartMs - b.timelineStartMs).map((clip) => clip.timelineEndMs - clip.timelineStartMs);
           const postProject = result.execution.postProject;
           const postDurations = postProject.tracks.flatMap((track) => track.clips).sort((a, b) => a.timelineStartMs - b.timelineStartMs).map((clip) => clip.timelineEndMs - clip.timelineStartMs);
           setReferenceStyleExecutionSummary({
             executed: result.execution.appliedActionCount,
             rejected: result.reviewState.entries.filter((entry) => entry.status === "REJECTED").length,
             protectedSkipped: referenceStylePlan?.status === "READY_FOR_REVIEW" ? referenceStylePlan.proposal.items.filter((item) => item.protected).length : 0,
-            preFit: evaluateReferenceStyleFit(referenceStyleAnalysis.profile, preDurations, editorProject.durationMs).score,
+            preFit: evaluateReferenceStyleFit(referenceStyleAnalysis.profile, preDurations, base.durationMs).score,
             postFit: evaluateReferenceStyleFit(referenceStyleAnalysis.profile, postDurations, postProject.durationMs).score,
           });
         }
       } else try {
-        const authoritativePostProject = result.execution?.postProject ?? editorProject;
-        const videoSemanticEvidence = currentVideoSemanticEvidence(editorProject);
+        const authoritativePostProject = result.execution?.postProject ?? base;
+        const videoSemanticEvidence = currentVideoSemanticEvidence(base);
         const evaluation = evaluateEditorExecution({
           proposalBundle: editorProposal,
           humanReviewState: result.reviewState,
@@ -4258,7 +4805,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         }
         setNotice(editorProposal.safeNoChangeOutcome
           ? "已确认保持当前结果；项目未修改，也未创建执行历史。"
-          : "审核已完成：全部建议均已拒绝，项目未发生变化");
+          : reorder ? "审核已完成：本批排序未全部接受，项目未发生变化。" : "审核已完成：全部建议均已拒绝，项目未发生变化");
         return;
       }
       if (result.status === "EXECUTION_FAILED" || !result.execution) {
@@ -4267,6 +4814,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       }
       if (result.history.shouldRecord && result.history.undoProject && result.history.redoProject) {
         setEditorAIUndoProject(cloneProject(result.history.undoProject));
+        if (attaching && !reorder?.assembly?.coveragePlan) setAudioModeChoice(null);
         handleEditorProjectChange(cloneProject(result.history.redoProject));
         setNotice(`已执行 ${result.execution.appliedActionCount} 条批准修改；可作为一次操作撤销`);
       } else {
@@ -4278,6 +4826,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       }
       setProposalReviewError(error instanceof Error ? error.message : "无法执行已批准修改。");
     } finally {
+      executingProposal.current = false;
       setProposalExecutionBusy(false);
     }
   };
@@ -4329,166 +4878,189 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
 
     useEffect(()=>{if(editorProject&&jobState==="idle"){const clips=editorProject.tracks.filter(t=>t.type==="video"||t.type==="broll").flatMap(t=>t.clips);if(clips.length&&clips.every(c=>assets.some(a=>a.id===c.assetId&&a.preview))){setMatchSegments(projectToMatchSegments(editorProject));setJobState("done");setProgress(100);}}},[editorProject,assets,jobState]);
 
-  const validateRequirementsPlan = (review: EditorRequirementsReview) => applyAIEditingPlan(
-    review.result.result.data,
-    {
-      project: review.project,
-      ownedAssetIds: new Set(review.assets.filter(asset => asset.preview && asset.file).map(asset => asset.id)),
-      audioSourceDurationMs: review.audioDurationMs,
-      ...(review.constraintSet ? { constraintSet: review.constraintSet } : {}),
-      ...(review.intentSession.proposalContext ? { constraintContext: {
-        intentVersionId: review.intentSession.proposalContext.sourceIntentVersionId,
-        constraintSetId: review.intentSession.proposalContext.sourceConstraintSetId,
-        constraintFingerprint: review.intentSession.proposalContext.sourceConstraintFingerprint,
-      } } : {}),
-      ...(review.intentSession.ledger ? { rejectedOperationTuples: review.intentSession.ledger.rejectedProposalOperationTuples } : {}),
-    },
-  );
-
-  const currentRequirementsReview = requirementsReview
-    && requirementsReview.userId === userId
-    && requirementsReview.provider === selectedAIProvider
-    && requirementsReview.project === editorProject
-    && requirementsReview.assets === assets
-    && requirementsReview.audioSelection === audioSelection
-    && requirementsReview.audioDurationMs === audioDurationMs
-    && requirementsReview.constraintSet === activeConstraintSet
-    && requirementsReview.intentSession === creativeIntentSession
-    && requirementsReview.requirement === requirementDraft.trim()
-    ? requirementsReview : null;
-
-  useEffect(() => {
-    if (!currentRequirementsReview && requirementsReview) setRequirementsReview(null);
-  }, [currentRequirementsReview, requirementsReview]);
-
-  const runEditorTextTask = async () => {
-    if (editorAITaskInFlight.current || mediaImportBusy) return;
-    setRequirementsReview(null);
-    setEditorAIApplyResult(null);
-    setEditorAITaskError(null);
-    if (!userId) {
-      setEditorAITaskError("请先登录后再使用 AI 功能。");
-      return;
-    }
+  const runEditorTextTask = async (task: EditorAITaskId, requirementOverride?: string) => {
     if (!selectedAIProvider) {
       setEditorAITaskError("请先选择一个已经连接的 AI 服务。");
       return;
     }
-    if (!editorProject) {
-      setEditorAITaskError("请先建立时间线，再生成剪辑建议。");
-      return;
-    }
-    const editingRequirement = requirementDraft.trim();
-    if (!editingRequirement) {
-      setEditorAITaskError("请先填写剪辑需求。");
-      return;
-    }
-    if (creativeIntentSession.intent && creativeIntentSession.status !== "READY_TO_PLAN") {
-      setEditorAITaskError("请先确认当前保护范围并完成约束决策。");
-      return;
-    }
-    const ownedAssetIds = new Set(assets.filter(asset => asset.preview && asset.file).map(asset => asset.id));
-    const readiness = inspectEditorVisualContext(editorProject, ownedAssetIds);
-    if (readiness.status !== "READY") {
-      setEditorAITaskError(editorVisualContextMessage(readiness.status));
-      return;
-    }
-    const activeVisualClips = editorProject.tracks
-      .filter((track) => track.type === "video" || track.type === "broll")
-      .flatMap((track) => track.clips.filter((clip) => (
-        clip.trackId === track.id
-        && clip.timelineStartMs <= previewElapsed * 1_000
-        && previewElapsed * 1_000 < clip.timelineEndMs
-        && assets.some((asset) => asset.id === clip.assetId && asset.kind === clip.kind)
-      )));
-    let speedTarget: ReturnType<typeof explicitVideoSpeedTarget>;
-    try {
-      speedTarget = explicitVideoSpeedTarget(editingRequirement, editorProject);
-    } catch {
-      setEditorAITaskError("请核对时间线上的视频序号和倍速。支持 0.25 至 4 倍。");
-      return;
-    }
-    const input = {
-      editingRequirement: speedTarget
-        ? `将时间线中 ID 为 ${speedTarget.clipId} 的视频片段设置为 ${speedTarget.rate} 倍速。只修改这一个片段。`
-        : editingRequirement,
-      editorContext: createSafeEditorAIContext(
-        editorProject,
-        ownedAssetIds,
-        audioDurationMs,
-        activeVisualClips.length === 1 ? activeVisualClips[0].id : undefined,
-      ),
-    };
 
-    editorAITaskInFlight.current = true;
-    const viewVersion = editorAITaskViewVersion.current;
-    setEditorAITaskBusy(true);
-    try {
-      const result = await runAITask({ task: "editor.requirements_parse", provider: selectedAIProvider, input });
-      if (viewVersion !== editorAITaskViewVersion.current) return;
-      if (result.task !== "editor.requirements_parse" || result.provider !== selectedAIProvider
-        || result.result.capability !== "TEXT_REASONING") {
-        throw new Error("Unexpected editing task response.");
+    const editingRequirement = (requirementOverride ?? requirements).trim();
+    const currentSubtitleText = (subtitleText.trim() || recognizedSubtitleText.trim()).slice(0, 24_000);
+    const assetDescriptions = assets.slice(0, 24).map((asset, index) => [
+      `素材 ${index + 1}`,
+      asset.kind,
+      asset.name,
+      typeof asset.semanticScore === "number" ? asset.semanticTopic : undefined,
+    ].filter(Boolean).join("，"));
+    let input: EditorTaskInput;
+    if (editorProject && (task === "editor.creative_intent_parse" || task === "editor.requirements_parse")) {
+      const readiness = inspectEditorVisualContext(editorProject, new Set(assets.map((asset) => asset.id)));
+      if (readiness.status !== "READY") {
+        setEditorAITaskError(editorVisualContextMessage(readiness.status));
+        return;
       }
-      if (speedTarget) verifyExplicitVideoSpeedPlan(parseAIEditingPlan(result.result.data), speedTarget);
-      const review: EditorRequirementsReview = {
-        result, operationCount: 0, project: editorProject, assets, audioSelection, audioDurationMs,
-        requirement: editingRequirement, userId, provider: selectedAIProvider,
-        constraintSet: activeConstraintSet, intentSession: creativeIntentSession,
+    }
+
+    if (task === "editor.creative_intent_parse") {
+      if (!editorProject) {
+        setEditorAITaskError("请先生成剪辑预览，再分析创作意图。");
+        return;
+      }
+      if (!editingRequirement) {
+        setEditorAITaskError("请先填写创作要求。");
+        return;
+      }
+      input = { editingRequirement };
+    } else if (task === "editor.requirements_parse") {
+      if (!editorProject) {
+        setEditorAITaskError("请先生成剪辑预览，再让 AI 安全应用高级剪辑需求。");
+        return;
+      }
+      if (!editingRequirement) {
+        setEditorAITaskError("请先填写并保存高级剪辑需求。");
+        return;
+      }
+      const activeVisualClips = editorProject.tracks
+        .filter((track) => track.type === "video" || track.type === "broll")
+        .flatMap((track) => track.clips.filter((clip) => (
+          clip.trackId === track.id
+          && clip.timelineStartMs <= previewElapsed * 1_000
+          && previewElapsed * 1_000 < clip.timelineEndMs
+          && assets.some((asset) => asset.id === clip.assetId && asset.kind === clip.kind)
+        )));
+      input = {
+        editingRequirement,
+        ...(currentSubtitleText ? { subtitleText: currentSubtitleText } : {}),
+        ...(assetDescriptions.length ? { assetDescriptions } : {}),
+        editorContext: createSafeEditorAIContext(
+          editorProject,
+          new Set(assets.map((asset) => asset.id)),
+          audioDurationMs,
+          activeVisualClips.length === 1 ? activeVisualClips[0].id : undefined,
+        ),
       };
-      const candidate = validateRequirementsPlan(review);
-      setRequirementsReview({ ...review, operationCount: candidate.project === editorProject ? 0 : candidate.applied.length });
+    } else if (task === "editor.subtitle_semantic_plan") {
+      if (!currentSubtitleText) {
+        setEditorAITaskError("请先准备字幕或歌词文本。");
+        return;
+      }
+      input = {
+        subtitleText: currentSubtitleText,
+        ...(editingRequirement ? { editingRequirement } : {}),
+      };
+    } else if (task === "editor.asset_match_plan") {
+      if (assetDescriptions.length === 0) {
+        setEditorAITaskError("请先上传带有名称或描述的素材。");
+        return;
+      }
+      input = {
+        assetDescriptions,
+        ...(currentSubtitleText ? { subtitleText: currentSubtitleText } : {}),
+        ...(editingRequirement ? { editingRequirement } : {}),
+      };
+    } else if (task === "editor.timeline_plan") {
+      if (!editingRequirement) {
+        setEditorAITaskError("请先填写并保存高级剪辑需求。");
+        return;
+      }
+      input = {
+        editingRequirement,
+        ...(currentSubtitleText ? { subtitleText: currentSubtitleText } : {}),
+        ...(assetDescriptions.length ? { assetDescriptions } : {}),
+      };
+    } else {
+      if (!editingRequirement) {
+        setEditorAITaskError("请先填写并保存高级剪辑需求。");
+        return;
+      }
+      input = {
+        editingRequirement,
+        ...(currentSubtitleText ? { subtitleText: currentSubtitleText } : {}),
+      };
+    }
+
+    setEditorAITaskBusy(true);
+    setEditorAITaskError(null);
+    setEditorAIPlan(null);
+    if (task === "editor.requirements_parse") setEditorAIApplyResult(null);
+    if (task === "editor.creative_intent_parse") {
+      setCreativeIntentSession(analyzingCreativeIntentSessionV1(editingRequirement));
+      setActiveConstraintSet(null);
+      setCollaborativeOptionSet(null);
+      setSelectedCollaborativeOptionId(null);
+      setOptionReviewById({});
+      setEditorProposal(null);
+      setEditorProposalReview(null);
+    }
+    try {
+      const result = await runAITask({ task, provider: selectedAIProvider, input });
+      if (task === "editor.creative_intent_parse" && editorProject) {
+        const intent = parseCreativeIntentModelOutputV1({
+          modelOutput: result.result.data,
+          projectId: editorProject.id,
+          sourceRequest: editingRequirement,
+          createdAt: new Date().toISOString(),
+        });
+        const ready = creativeIntentReadySessionV1(intent, creativeIntentSession.ledger);
+        const next = ready.status === "INTENT_READY"
+          ? evaluateCreativeIntentSessionV1({
+              session: ready,
+              project: editorProject,
+              videoSemanticAnalyses: currentVideoSemanticEvidence(editorProject),
+            })
+          : ready;
+        setRequirements(editingRequirement);
+        setRequirementDraft(editingRequirement);
+        setCreativeIntentSession(next);
+        setActiveConstraintSet(next.constraintSet);
+        setRequirementDialogOpen(false);
+        setNotice(next.status === "GROUNDING_REQUIRED" ? "创作意图已分析，请确认保护范围" : "创作意图已通过可行性检查");
+      } else if (task === "editor.requirements_parse" && editorProject) {
+        const applied = applyAIEditingPlan(result.result.data, {
+          project: editorProject,
+          ownedAssetIds: new Set(assets.map((asset) => asset.id)),
+          audioSourceDurationMs: audioDurationMs,
+          ...(activeConstraintSet ? { constraintSet: activeConstraintSet } : {}),
+          ...(creativeIntentSession.proposalContext ? { constraintContext: {
+            intentVersionId: creativeIntentSession.proposalContext.sourceIntentVersionId,
+            constraintSetId: creativeIntentSession.proposalContext.sourceConstraintSetId,
+            constraintFingerprint: creativeIntentSession.proposalContext.sourceConstraintFingerprint,
+          } } : {}),
+          ...(creativeIntentSession.ledger ? { rejectedOperationTuples: creativeIntentSession.ledger.rejectedProposalOperationTuples } : {}),
+        });
+        if (applied.project !== editorProject) {
+          setEditorAIUndoProject(cloneProject(editorProject));
+          handleEditorProjectChange(applied.project);
+        }
+        if (applied.audioSelection !== audioSelection) {
+          setAudioSelection(applied.audioSelection);
+          setAudioStartInput(formatTimeMs(applied.audioSelection.sourceInMs));
+          setAudioEndInput(formatTimeMs(applied.audioSelection.sourceOutMs));
+        }
+        setRequirements(editingRequirement);
+        setRequirementDraft(editingRequirement);
+        setEditorAIApplyResult(applied);
+        setNotice(`AI 已安全应用 ${applied.applied.length} 项剪辑操作`);
+      } else {
+        setEditorAIPlan(result);
+      }
     } catch (error) {
-      if (viewVersion === editorAITaskViewVersion.current) setEditorAITaskError(editorRequirementsError(error));
+      if (task === "editor.requirements_parse") {
+        setEditorAITaskError(
+          error instanceof AIEditingPlanValidationError
+            ? "AI 返回的剪辑计划未通过安全校验，时间线没有修改。"
+            : "暂时无法理解该剪辑需求，请稍后重试或手动调整。",
+        );
+      } else if (task === "editor.creative_intent_parse") {
+        setCreativeIntentSession(emptyCreativeIntentSessionV1(editingRequirement));
+        setEditorAITaskError(error instanceof Error ? error.message : "创作意图输出未通过严格校验。");
+      } else {
+      setEditorAITaskError(error instanceof Error ? error.message : "AI 任务暂时无法完成。");
+      }
     } finally {
-      editorAITaskInFlight.current = false;
       setEditorAITaskBusy(false);
     }
   };
-
-  const confirmRequirementsPlan = () => {
-    if (editorAITaskBusy || !editorProject || !currentRequirementsReview?.operationCount) return;
-    setRequirementsReview(null);
-    setEditorAITaskError(null);
-    try {
-      const applied = validateRequirementsPlan(currentRequirementsReview);
-      if (applied.project === editorProject || !applied.applied.length) return;
-      setEditorAIUndoProject(cloneProject(editorProject));
-      handleEditorProjectChange(applied.project);
-      setAudioSelection(applied.audioSelection);
-      setAudioStartInput(formatTimeMs(applied.audioSelection.sourceInMs));
-      setAudioEndInput(formatTimeMs(applied.audioSelection.sourceOutMs));
-      setEditorAIApplyResult(applied);
-      setNotice(`已按你的确认应用 ${applied.applied.length} 项剪辑操作`);
-    } catch (error) {
-      setEditorAITaskError(editorRequirementsError(error));
-    }
-  };
-
-  const requirementsReviewPanel = (
-    <>
-      <AITaskResultPreview
-        busy={editorAITaskBusy}
-        error={null}
-        result={currentRequirementsReview?.result ?? null}
-        title="剪辑建议预览"
-      />
-      {editorAITaskError && <p className="editor-ai-dialog-error" role="alert">{editorAITaskError}</p>}
-      {requirementsReview && !currentRequirementsReview && <p role="status">项目、需求或账号状态已变化，请重新生成建议。</p>}
-      {currentRequirementsReview && (
-        <div className="editor-proposal-actions">
-          <p>{currentRequirementsReview.operationCount
-            ? `请核对全部 ${currentRequirementsReview.operationCount} 项可执行操作，再确认应用。`
-            : "这份建议没有可应用的时间线更改。"}</p>
-          <button className="platform-secondary-button" type="button" onClick={() => setRequirementsReview(null)}>放弃建议</button>
-          {currentRequirementsReview.operationCount > 0 && (
-            <button className="flow-primary" type="button" onClick={confirmRequirementsPlan}>确认并应用剪辑建议</button>
-          )}
-        </div>
-      )}
-      {editorAIApplyResult && <EditorAIApplySummary result={editorAIApplyResult} />}
-    </>
-  );
 
   const explanationConstraintSet = activeConstraintSet ?? creativeIntentSession.constraintSet ?? undefined;
   const protectionAnnotations = useMemo(() => editorProject ? deriveProtectedTimelineAnnotationsV1({
@@ -4504,18 +5076,34 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
     evaluation: editorEvaluation, repairProposal: editorRepairProposal, repairReview: editorRepairReview,
   }) : Object.freeze([]), [editorProject, creativeIntentSession.intent, creativeIntentSession.feasibilityReport, explanationConstraintSet, protectionAnnotations, blockedExplanationResult, collaborativeOptionSet, selectedCollaborativeOptionId, editorProposal, reviewedEvidenceProposal, editorProposalReview, reviewedPlanEvidence, editorEvaluation, editorRepairProposal, editorRepairReview]);
 
-  const goFlow = (next: EditorFlowStage) => {
-    if (next !== flowStage) editorAITaskViewVersion.current++;
-    setEditorAITaskError(null);
-    setPreviewPlaying(false);
-    previewVideoRef.current?.pause();
-    previewAudioRef.current?.pause();
-    pauseSelectionPreview();
-    setFlowStage(next);
+  const goFlow=(next:EditorFlowStage)=>{setPreviewPlaying(false);previewVideoRef.current?.pause();previewAudioRef.current?.pause();pauseSelectionPreview();setListenRequest(null);setFlowStage(next);};
+  const openSubtitleEditor = (method?: "transcript") => {
+    if (method) { setRecognitionMethod(method); setSubtitleSource("auto"); }
+    goFlow("sound");
+    requestAnimationFrame(() => {
+      document.getElementById(method === "transcript" ? "editor-source-transcript" : "subtitle-recognition")?.focus();
+    });
   };
-  const enterFinish = () => {
-    goFlow("finish");
-    if (needsInitialTimeline && canGenerate) void startJob(true);
+  const openSubtitleLyrics = () => openSubtitleEditor("transcript");
+  const locateRecognitionAudio = (positionMs: number): SubtitleAudioPart | undefined => {
+    if (recognitionSource === "external") {
+      let index = audioOffsets.length - 1;
+      while (index >= 0 && Math.round(audioOffsets[index] * 1000) > positionMs) index--;
+      const audio = audios[index];
+      if (!audio?.url) return undefined;
+      const startMs = Math.round(audioOffsets[index] * 1000);
+      return { url: audio.url, sourceMs: positionMs - startMs, endMs: Math.round((audioOffsets[index] + audio.duration) * 1000), rate: 1 };
+    }
+    const segment = matchSegmentAt(recognitionSegments, positionMs / 1000);
+    const video = assets.find((asset) => asset.id === segment?.assetId && asset.kind === "视频");
+    if (!segment || !video?.preview) return undefined;
+    const end = Math.min(segment.end, ...recognitionSegments.filter((part) => part.start > positionMs / 1000).map((part) => part.start));
+    return { url: video.preview, endMs: Math.round(end * 1000), sourceMs: matchSegmentSourceTime(segment, positionMs / 1000) * 1000,
+      rate: matchSegmentRateAt(segment, positionMs / 1000) };
+  };
+  const listenSubtitleRange = (startMs: number, endMs: number) => {
+    pauseSelectionPreview();
+    setListenRequest({ startMs, endMs });
   };
   const flowStatus:Record<EditorFlowStage,string>={materials:assets.length?assets.length+" 项画面素材":"先添加视频或图片",sound:audioModes[audioMode]+(subtitleCues.length?"，"+subtitleCues.length+" 句字幕":"，字幕可跳过"),assistant:editorProposal?"有建议待审核":reviewedPlanEvidence?"已审核":"按需使用，可跳过",finish:renderState==="ready"?"成片已生成":editorProject?"时间线已建立":"待建立时间线"};
   return (
@@ -4527,7 +5115,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             <h1>视频剪辑</h1>
             
           </div>
-          <button className="quiet-button" disabled={Boolean(editorProject) || mediaImportBusy} onClick={loadDemo} type="button">
+          <button className="quiet-button" onClick={loadDemo} type="button">
             载入演示
           </button>
         </div>
@@ -4537,7 +5125,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
 
       </section>
 
-      <nav className="editor-flow-nav" aria-label="剪辑阶段">{EDITOR_FLOW_STAGES.map((step,index)=><button key={step.id} type="button" aria-current={flowStage===step.id?"step":undefined} onClick={() => step.id === "finish" ? enterFinish() : goFlow(step.id)}><span className="flow-stage-index">{String(index+1).padStart(2,"0")}</span><span><b>{step.title}</b><small>{flowStatus[step.id]}</small></span>{step.optional&&<em>可选</em>}</button>)}</nav><section className="workspace editor-flow-workspace" id="workspace"><section className="editor-flow-stage" data-editor-stage="materials" hidden={flowStage!=="materials"} aria-labelledby="flow-materials"><header className="flow-stage-heading"><span>01</span><div><h2 id="flow-materials">添加素材</h2><p>先添加视频或图片。独立音频可稍后添加。</p></div></header><div className="panel input-panel flow-card"><div className="panel-heading">
+      <nav className="editor-flow-nav" aria-label="剪辑阶段">{EDITOR_FLOW_STAGES.map((step,index)=><button key={step.id} type="button" aria-current={flowStage===step.id?"step":undefined} onClick={()=>goFlow(step.id)}><span className="flow-stage-index">{String(index+1).padStart(2,"0")}</span><span><b>{step.title}</b><small>{flowStatus[step.id]}</small></span>{step.optional&&<em>可选</em>}</button>)}</nav><section className="workspace editor-flow-workspace" id="workspace"><section className="editor-flow-stage" data-editor-stage="materials" hidden={flowStage!=="materials"} aria-labelledby="flow-materials"><header className="flow-stage-heading"><span>01</span><div><h2 id="flow-materials">添加素材</h2><p>先添加视频或图片。独立音频可稍后添加。</p></div></header><div className="panel input-panel flow-card"><div className="panel-heading">
             <div>
               
               <div>
@@ -4547,10 +5135,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             </div>
             <span className="count-chip">{assets.length}/30</span>
           </div><input
-            accept="video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp"
+            accept="video/mp4,video/quicktime,image/jpeg,image/png,image/webp"
             hidden
             multiple
-            disabled={!draftLoaded || mediaImportBusy}
             onChange={handleMediaChange}
             ref={mediaInput}
             type="file"
@@ -4571,17 +5158,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             <span className="upload-orbit"><UploadIcon size={27} /></span>
             <b>拖入视频或图片素材</b>
             <span>或点击选择文件，单个文件最大 2GB</span>
-            <small>支持浏览器可播放的 MP4、WebM、MOV，以及 JPG、PNG、WebP</small>
-          </div>
-          {legacyDraftAvailable && !editorProject && !assets.length && (
-            <div className="flow-relink">
-              <p>此浏览器有旧版剪辑草稿。请确认它是你的工程，再恢复到当前工作区。</p>
-              <button type="button" className="platform-secondary-button" onClick={recoverLegacyDraft}>恢复此浏览器的旧工程</button>
-            </div>
-          )}
-          {mediaImportBusy && <p role="status">正在读取文件并核对素材内容…</p>}
-          {mediaImportError && <p role="alert" className="asset-alert">{mediaImportError}</p>}
-          {assets.length > 0 && (
+            <small>支持 MP4、MOV、JPG、PNG、WEBP</small>
+          </div>{assets.length > 0 && (
             <div className="asset-list">
               {assets.map((asset, index) => (
                 <div className="asset-row" key={asset.id}>
@@ -4590,11 +5168,19 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   </span>
                   <div className="asset-name">
                     <b>{asset.name}</b><small className="asset-timeline-state">{editorProject?.tracks.some(t=>t.clips.some(c=>c.assetId===asset.id))?"已在时间线":"未加入时间线"}</small>
-                    <small className="asset-link-state">{asset.preview ? "本地文件已关联" : "本地文件待关联"}</small>
                     <span>
                       {asset.kind}，{asset.size}
                       {asset.duration ? `，${formatDuration(asset.duration)}` : ""}
                     </span>
+                    {asset.codecStatus === "incompatible" && (
+                      <small className="asset-alert">视频编码不兼容，生成时将自动转成 H.264</small>
+                    )}
+                    {asset.codecStatus === "converting" && (
+                      <small className="asset-processing">正在转码（{conversionProgress}%）</small>
+                    )}
+                    {asset.codecStatus === "error" && (
+                      <small className="asset-alert">自动转码失败，请压缩素材后重试</small>
+                    )}
                     {asset.semanticTopic && (
                       <small className="asset-insight">
                         {CLIP_TEST_ENABLED ? "视觉候选：" : "已识别："}{asset.semanticTopic}
@@ -4602,74 +5188,22 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                       </small>
                     )}
                   </div>
-                  {!hasVisualTimeline && (
-                    <label>
-                      <input type="checkbox" aria-label={`加入初始时间线 ${asset.name}`}
-                        checked={!excludedInitialAssetIds.has(asset.id)}
-                        onChange={event => {
-                          const included = event.target.checked;
-                          setExcludedInitialAssetIds(current => {
-                            const next = new Set(current);
-                            if (included) next.delete(asset.id);
-                            else next.add(asset.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      加入初始时间线
-                    </label>
-                  )}
                   <span className="asset-order">{String(index + 1).padStart(2, "0")}</span>
-                  <button aria-label={`移除 ${asset.name}`} className="remove-button"
-                    disabled={mediaImportBusy || !asset.preview && Boolean(editorProject?.assets.some(item => item.id === asset.id))}
-                    onClick={() => removeAsset(asset.id)} type="button">×</button>
+                  <button aria-label={`移除 ${asset.name}`} className="remove-button" onClick={() => removeAsset(asset.id)} type="button">×</button>
                 </div>
               ))}
               <button className="add-more" onClick={() => mediaInput.current?.click()} type="button">＋ 继续添加素材</button>
             </div>
-          )}
-          {editorProject && editorProject.assets.some(asset => !assets.some(item => item.id === asset.id && item.preview)) && (
-            <section className="flow-relink" aria-label="恢复素材关联">
-              <h3>工程已恢复，文件待关联</h3>
-              <p>可在上方批量选择原文件，或在这里逐项关联。剪辑位置和字幕会保留。</p>
-              {editorProject.assets.filter(asset => !assets.some(item => item.id === asset.id && item.preview)).map(asset => (
-                <label key={asset.id}>
-                  <span>{asset.name}</span>
-                  <input aria-label={`重新关联 ${asset.name}`} type="file"
-                    accept={asset.kind === "视频" ? "video/*" : "image/*"} disabled={mediaImportBusy}
-                    onChange={event => {
-                      const file = event.target.files?.[0];
-                      event.target.value = "";
-                      if (!file) return;
-                      if (asset.mediaIdentity) {
-                        void importVisualFiles([file], { assetId: asset.id, legacyConfirmed: false });
-                      } else if (file.name !== asset.name || (asset.kind === "视频" ? !file.type.startsWith("video/") : !file.type.startsWith("image/"))) {
-                        setMediaImportError("文件名或类型与旧工程记录不一致。");
-                      } else {
-                        setMediaImportError("");
-                        setLegacyRelink({ assetId: asset.id, file, preview: URL.createObjectURL(file) });
-                      }
-                    }}
-                  />
-                </label>
-              ))}
-              {legacyRelink && (
-                <div aria-label="核对旧工程原文件">
-                  <p>旧工程没有内容指纹。请预览并核对这是原始素材，再确认关联。</p>
-                  {legacyRelink.file.type.startsWith("video/") ? <video src={legacyRelink.preview} controls preload="metadata" />
-                    // eslint-disable-next-line @next/next/no-img-element
-                    : <img src={legacyRelink.preview} alt="待核对的原始图片" />}
-                  <button type="button" className="platform-secondary-button" onClick={() => setLegacyRelink(null)}>取消关联</button>
-                  <button type="button" className="platform-secondary-button" disabled={mediaImportBusy}
-                    onClick={() => {
-                      const { assetId, file } = legacyRelink;
-                      setLegacyRelink(null);
-                      void importVisualFiles([file], { assetId, legacyConfirmed: true });
-                    }}>确认是原始文件</button>
-                </div>
-              )}
-            </section>
-          )}
+          )}{editorProject&&editorProject.assets.some(a=>!assets.some(r=>r.id===a.id&&r.preview))&&<section className="flow-relink" aria-label="恢复素材关联"><h3>工程已恢复，文件待关联</h3><p>重新选择原文件即可恢复播放，剪辑位置和字幕不会改变。{cloud ? "本次将核对已保存的文件指纹。" : "旧工程无法自动核实文件内容，请核对画面。"}</p>{editorProject.assets.filter(a=>!assets.some(r=>r.id===a.id&&r.preview)).map(a=><label key={a.id}><span>{a.name}</span><input aria-label={"重新关联 "+a.name} type="file" accept={a.kind==="视频"?"video/*":"image/*"} onChange={e=>{const file=e.target.files?.[0];if(file)void relinkVisualFile(a.id,file);e.target.value="";}}/></label>)}</section>}
+          {cloud && (missingSavedAudio.length > 0 || cloud.snapshot.files.secondaryAudio.some((file) => !secondaryAudioSources[file.id]
+            && editorProject?.secondaryAudioClips?.some((clip) => clip.id === file.id))) && <section className="flow-relink" aria-label="恢复音频关联">
+            <h3>重新关联原音频</h3>
+            {missingSavedAudio.map((file) => <label key={file.id}>{file.name}<input aria-label={"重新关联 " + file.name}
+              type="file" accept="audio/*" onChange={(event) => { const selected = event.target.files?.[0]; if (selected) void relinkProjectAudio(file, selected); event.target.value = ""; }} /></label>)}
+            {cloud.snapshot.files.secondaryAudio.filter((file) => !secondaryAudioSources[file.id] && editorProject?.secondaryAudioClips?.some((clip) => clip.id === file.id))
+              .map((file) => <label key={file.id}>{file.name}<input aria-label={"重新关联辅助音频 " + file.name}
+                type="file" accept="audio/*" onChange={(event) => { const selected = event.target.files?.[0]; if (selected) void relinkProjectAudio(file, selected, true); event.target.value = ""; }} /></label>)}
+          </section>}
           <div className="panel-heading compact">
             <div>
               
@@ -4723,15 +5257,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           )}<label className="consent">
             <input checked={consent} onChange={(event) => setConsent(event.target.checked)} type="checkbox" />
             <span>我确认拥有上传素材和音频的使用权，内容不涉及患者隐私或未经授权的个人信息。</span>
-          </label><div className="flow-material-actions">
-            {!needsInitialTimeline && <p className="flow-note">已有时间线。继续精剪会保留当前片段。</p>}
-            <button className="flow-primary" type="button"
-              disabled={!canPrepareEditor || (needsInitialTimeline && !canGenerate)}
-              onClick={() => void startJob(true)}
-            >{startingJob ? "正在准备素材…" : needsInitialTimeline ? "开始手动剪辑" : "继续精剪"}</button>
-            {needsInitialTimeline && !canGenerate && <small className="flow-disabled-reason">{initialTimelineHint}</small>}<button className="flow-link" type="button" onClick={()=>goFlow("sound")}>设置声音与字幕（可选）</button></div></div></section><section className="editor-flow-stage" data-editor-stage="sound" hidden={flowStage!=="sound"} aria-labelledby="flow-sound"><header className="flow-stage-heading"><span>02</span><div><h2 id="flow-sound">声音与字幕</h2><p>可选，可直接使用视频原声，字幕也可以跳过。</p></div></header><div className="panel flow-card"><h3>声音来源</h3><div className="field audio-source-field">
+          </label><div className="flow-material-actions">{localVideoAssets.length > 0 && <button className="flow-secondary" type="button" onClick={() => goFlow("assistant")}>用 AI 匹配并建立时间线</button>}{editorProject&&<p className="flow-note">已有时间线。添加文件不会自动替换原有片段。</p>}<button className="flow-primary" type="button" disabled={!canGenerate || jobState === "processing"} onClick={()=>editorProject?goFlow("finish"):void startJob(true)}>{startingJob?"正在准备素材…":editorProject?"前往精剪与导出":"开始手动剪辑"}</button>{!canGenerate&&<small className="flow-disabled-reason">{!assets.some(a=>a.preview)?"先添加视频或图片。":!consent?"请先确认素材使用权。":audioMode==="external"&&!audios.length?"独立音频模式需要声音文件，可在声音设置中改用视频原声。":"请在声音设置中检查音频区间与时长。"}</small>}<button className="flow-link" type="button" onClick={()=>goFlow("sound")}>设置声音与字幕（可选）</button></div></div></section><section className="editor-flow-stage" data-editor-stage="sound" hidden={flowStage!=="sound"} aria-labelledby="flow-sound"><header className="flow-stage-heading"><span>02</span><div><h2 id="flow-sound">声音与字幕</h2><p>可选，可直接使用视频原声，字幕也可以跳过。</p></div></header><div className="panel flow-card"><h3>声音来源</h3>
+            {typeof assignedSong === "string" && !assignedSongReady && <p role="status">请重新选择原歌曲文件。通过内容校验后会恢复原音轨；当前导出已暂停。</p>}
+            <div className="field audio-source-field">
             <label htmlFor="editor-audio-mode">音频模式</label>
-            <select className="editor-audio-mode" id="editor-audio-mode" value={audioMode} disabled={renderState === "rendering" || jobState === "processing" || startingJob || transcriptionBusy} onChange={(event) => {
+            <select className="editor-audio-mode" id="editor-audio-mode" value={audioMode} disabled={typeof assignedSong === "string" || renderState === "rendering" || jobState === "processing" || startingJob || transcriptionBusy} onChange={(event) => {
               if (speechProtected && event.target.value !== "original") {
                 setNotice("当前工程已锁定讲话内容，不能更换音频模式。");
                 return;
@@ -4935,7 +5465,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               </button>
             </div>
 
-            {jobState !== "done" && audios[selectionAudioIndex]?.url && (
+            {audios[selectionAudioIndex]?.url && (
               <audio
                 hidden
                 onEnded={handleSelectionAudioEnded}
@@ -4989,19 +5519,9 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             <div>
               
               <div>
-                <h3>选择字幕来源</h3>
+                <h3 id="subtitle-recognition" tabIndex={-1}>选择字幕来源</h3>
                 
               </div>
-            </div>
-            <div className="subtitle-proofread-actions">
-              {!subtitleCues.length && <small id="srt-empty-hint">暂无字幕可下载</small>}
-              <button
-                aria-describedby={!subtitleCues.length ? "srt-empty-hint" : undefined}
-                className="flow-secondary"
-                disabled={!subtitleCues.length}
-                onClick={() => downloadSubtitleFile(subtitleCues)}
-                type="button"
-              >下载 SRT</button>
             </div>
           </div><div className="subtitle-source-tabs">
             <button
@@ -5021,8 +5541,37 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               <span><b>上传同步字幕</b><small>SRT、VTT 或基础 ASS（需时间码）</small></span>
             </button>
           </div>
-{subtitleSource === "auto" ? (
-            <div className={`recognition-card state-${transcriptionState}`}>
+{subtitleSource === "auto" && <section className="subtitle-recognition-options" aria-label="识别字幕">
+            {audioMode === "mix" && <label>识别音源 <select value={mixRecognitionSource} disabled={transcriptionBusy}
+              onChange={(event) => setMixRecognitionSource(event.target.value as typeof mixRecognitionSource)}>
+              <option value="">请选择其中一路音频</option>
+              <option value="video">视频原声</option>
+              <option value="external">独立音频</option>
+            </select></label>}
+            <label>识别方式 <select value={recognitionMethod} disabled={transcriptionBusy} onChange={(event) => setRecognitionMethod(event.target.value as typeof recognitionMethod)}>
+              <option value="automatic">自动识别字幕</option>
+              <option value="transcript">根据已有文稿校准时间</option>
+            </select></label>
+            {!recognitionRange && <p role="status">{audioMode === "silent" ? "目前是静音模式，无法识别音频。可以上传已有时间码的字幕。"
+              : !recognitionSource ? "混音模式请选择识别视频原声或独立音频。"
+              : "当前音源不可读取或区间无效。请检查素材及音频选区。"}</p>}
+          </section>}
+          <div className="subtitle-recognition-playback" hidden={subtitleSource !== "auto"}>
+            {recognitionRange && <SubtitleAudioPreview key={recognitionRevision} range={recognitionRange} locate={locateRecognitionAudio}
+              request={listenRequest} onPosition={setRecognitionPlayhead} active={flowStage === "sound" && subtitleSource === "auto" && !selectionPreviewPlaying} />}
+          </div>
+          <div hidden={subtitleSource !== "auto" || recognitionMethod !== "transcript"}>
+            <LyricTimingPanel song={recognitionRange} lyrics={musicVideoLyricsDraft} setLyrics={updateSourceTranscript}
+              busy={transcriptionBusy} progress={transcriptionStageLabels[transcriptionStage]} hasCaptions={captionRecords.length > 0}
+              reviewed={recognitionSource === "external" && effectiveSong ? mergeCurrentSongCaptions(archivedSongLyrics,
+                captionRecords.filter((cue) => cue.lyricSongDigest === effectiveSong.digest), effectiveSong.sourceInMs)
+                : videoTranscription ? captionRecords.filter((cue) => cue.lyricTimingSource && cue.videoClipId
+                  && recognitionSegments.some((segment) => segment.id === cue.videoClipId)) : []}
+              align={alignLocalTranscript} apply={applyReviewedTranscript} formatSrt={cuesToSrt}
+              playhead={recognitionPlayhead} onListen={listenSubtitleRange} />
+          </div>
+          {subtitleSource === "auto" ? (recognitionMethod === "automatic" &&
+            <div className={"recognition-card state-" + transcriptionState}>
               <span className="recognition-icon"><AudioIcon /></span>
               <div>
                 <b>
@@ -5034,9 +5583,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                         ? "正在识别人声与停顿"
                         : transcriptionState === "error"
                           ? "音频识别失败"
-                          : audios.length
-                            ? audioMode === "external" ? `${audios.length} 段音频已就绪，将自动生成字幕` : audioMode === "silent" ? "可直接剪辑，或上传字幕" : "识别上传视频中的原声"
-                            : audioMode === "external" ? "上传旁白后自动识别" : audioMode === "silent" ? "可直接剪辑，或上传字幕" : "识别上传视频中的原声"}
+                          : recognitionSource === "external" ? "识别所选独立音频"
+                            : recognitionSource === "video" ? "识别视频原声" : "请选择可用的音频来源"}
                 </b>
                 {transcriptionState === "error" ? (
                   <>
@@ -5053,7 +5601,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                     )}
                   </>
                 ) : (
-                  <span>识别后可逐句校对；没有可靠时间码时不会估算。 <a href="/medclip-asr-notices/">模型与媒体组件许可</a></span>
+                  <span>{hasAuthoritativeTranscript ? "已有原稿或已校对字幕，请切换到「根据已有文稿校准时间」。" : "识别后可逐句校对；没有可靠时间码时不会估算。"}</span>
                 )}
                 <details className="advanced-settings transcription-advanced">
                   <summary>高级设置与识别诊断</summary>
@@ -5075,43 +5623,12 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   ))}
                   </div>
                   <div className="transcription-context">
-                  {!videoTranscription && <label>
-                    <span>已有原始文稿（可选，TTS音频推荐）</span>
-                    <textarea
-                      aria-label="已有原始文稿"
-                      disabled={transcriptionState === "loading" || transcriptionState === "running"}
-                      onChange={(event) => {
-                        setReferenceTranscript(event.target.value);
-                        if (captionRecords.length) {
-                          setSubtitleText("");
-                          setCaptionRecords([]);
-                          setRecognizedSubtitleText("");
-                          setTranscriptionState("idle");
-                          setTranscriptionStage("waiting");
-                          setEditorProject(null);
-                        }
-                      }}
-                      placeholder="填写生成这段音频时使用的原文；字幕将保留原文，只使用最终音频取得时间戳。"
-                      rows={3}
-                      value={referenceTranscript}
-                    />
-                  </label>}
                   <label>
                     <span>医学术语表（可选，用逗号分隔）</span>
                     <input
                       aria-label="医学术语表"
                       disabled={transcriptionState === "loading" || transcriptionState === "running"}
-                      onChange={(event) => {
-                        setMedicalTerms(event.target.value);
-                        if (captionRecords.length) {
-                          setSubtitleText("");
-                          setCaptionRecords([]);
-                          setRecognizedSubtitleText("");
-                          setTranscriptionState("idle");
-                          setTranscriptionStage("waiting");
-                          setEditorProject(null);
-                        }
-                      }}
+                      onChange={(event) => setMedicalTerms(event.target.value)}
                       placeholder="例如：阿司匹林，BRCA1，HER2"
                       type="text"
                       value={medicalTerms}
@@ -5122,16 +5639,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   <button
                     className={transcriptionQuality === "accurate" ? "selected" : ""}
                     disabled={transcriptionState === "loading" || transcriptionState === "running"}
-                    onClick={() => {
-                      setTranscriptionQuality("accurate");
-                      setSubtitleText("");
-                      setCaptionRecords([]);
-                      setRecognizedSubtitleText("");
-                      setTranscriptionState("idle");
-                      setTranscriptionProgress(0);
-                      setTranscriptionError("");
-                      setTranscriptionStage("waiting");
-                    }}
+                    onClick={() => setTranscriptionQuality("accurate")}
                     type="button"
                   >
                     医学准确
@@ -5139,16 +5647,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   <button
                     className={transcriptionQuality === "fast" ? "selected" : ""}
                     disabled={transcriptionState === "loading" || transcriptionState === "running"}
-                    onClick={() => {
-                      setTranscriptionQuality("fast");
-                      setSubtitleText("");
-                      setCaptionRecords([]);
-                      setRecognizedSubtitleText("");
-                      setTranscriptionState("idle");
-                      setTranscriptionProgress(0);
-                      setTranscriptionError("");
-                      setTranscriptionStage("waiting");
-                    }}
+                    onClick={() => setTranscriptionQuality("fast")}
                     type="button"
                   >
                     极速模式
@@ -5168,7 +5667,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 </button>
               ) : (
                 <button
-                  disabled={startingJob || renderState === "rendering" || (videoTranscription ? !hasVideoForTranscription : audioMode !== "external" || audioDuration <= 0 || !audios.some((audio) => audio.url))}
+                  disabled={startingJob || renderState === "rendering" || !recognitionRange || hasAuthoritativeTranscript}
                   onClick={() => {
                     void transcribeAudio().then(() => {
                       if (!videoTranscription) setNotice("字幕已按音频时间码生成，可在下方逐句校对");
@@ -5208,12 +5707,12 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   const basis = "source";
                   const parsed = buildSubtitleCues(
                     value,
-                    audioMode === "external" && audioDurationMs > 0 ? audioDurationMs : 86_400_000,
+                    recognitionSource === "external" && audioDurationMs > 0 ? audioDurationMs : 86_400_000,
                     true
                   );
                   setSubtitleText(value);
                   setCaptionRecords(
-                    audioMode === "external" && audioSelection.mode === "range"
+                    recognitionSource === "external" && audioSelection.mode === "range"
                       ? cropAndRebaseCaptions(
                           parsed,
                           audioSelection.sourceInMs,
@@ -5251,18 +5750,19 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               <div className="subtitle-proofread-header">
                 <div>
                   <span className="proofread-kicker">字幕校对</span>{captionTimelineHasOverlap(subtitleCues)&&<small role="status">存在重叠时码，字幕原文已保留，请在精剪中核对。</small>}
-                  <b>{subtitleSource === "auto" ? "自动识别文字，可逐句修改" : "字幕文字，可逐句修改"}</b>
+                  <b>字幕文字，可逐句修改</b>
                   <span>{subtitleCues.length} 句，{formatDuration(previewDuration)}。修改会同步到成片</span>
                 </div>
                 <div className="subtitle-proofread-actions">
                   {recognizedSubtitleText && !videoTranscription && subtitleText !== recognizedSubtitleText && (
                     <button onClick={restoreRecognizedSubtitles} type="button">恢复识别结果</button>
                   )}
+                  <button onClick={downloadSubtitleFile} type="button">下载 SRT</button>
                 </div>
               </div>
               <div className="subtitle-editor-list">
                 {subtitleCues.slice(0, captionVisibleCount).map((cue, index) => (
-                  <label
+                  <div
                     className={`subtitle-editor-row ${cue.needsReview ? "needs-review" : ""}`}
                     key={cue.id}
                   >
@@ -5278,8 +5778,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                         rows={Math.max(1, Math.ceil(Math.max(1, cue.text.length) / 28))}
                         value={cue.text}
                       />
+                      {subtitleSource === "auto" && recognitionRange && <button type="button" className="flow-link" onClick={() => {
+                        listenSubtitleRange(cue.startMs + recognitionRange.sourceInMs, cue.endMs + recognitionRange.sourceInMs);
+                      }}>试听第 {index + 1} 句</button>}
                     </span>
-                  </label>
+                  </div>
                 ))}
                 {captionVisibleCount < subtitleCues.length && (
                   <button
@@ -5295,25 +5798,22 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 自动识别字幕使用音频中对应语句的实际开始与结束时间；修改文字不会改变时间码。
               </small>
             </section>
-          )}<div className="flow-next"><button className="flow-link" type="button" onClick={()=>goFlow("materials")}>管理声音文件</button><button className="flow-secondary" type="button" onClick={()=>goFlow("assistant")}>使用 AI 辅助（可选）</button><button className="flow-primary" type="button" onClick={enterFinish}>前往精剪与导出</button></div></div></section><section className="editor-flow-stage" data-editor-stage="assistant" hidden={flowStage!=="assistant"} aria-labelledby="flow-assistant"><header className="flow-stage-heading"><span>03</span><div><h2 id="flow-assistant">AI 辅助剪辑</h2><p>可选，先生成建议，再由你审核执行。</p></div></header><div className="panel workflow-step-card ai-planning-step flow-card"><div className="flow-ai-context" role="status">{!editorProject?<><span>素材已上传后，还需要先建立时间线。</span><button className="flow-link" type="button" onClick={()=>goFlow("materials")}>去建立时间线</button></>:!editorProject.tracks.some(t=>t.clips.length)?<><span>当前工程还没有可编辑片段。</span><button className="flow-link" type="button" onClick={enterFinish}>去精剪添加片段</button></>:editorProject.tracks.flatMap(t=>t.clips).some(c=>!assets.some(a=>a.id===c.assetId&&a.preview))?<><span>时间线已有片段，部分文件需要重新关联。</span><button className="flow-link" type="button" onClick={()=>goFlow("materials")}>关联素材</button></>:<span>时间线已就绪。建议与实际执行分开，所有候选都需要审核。</span>}</div><div className="flow-ai-tabs" role="tablist" aria-label="AI 辅助方式">{[["request","按需求剪辑"],["lyrics","按字幕选镜头"],["reference","参考视频风格"]].map(([id,label])=><button key={id} type="button" role="tab" aria-selected={aiTool===id} onClick={()=>setAiTool(id as "request"|"lyrics"|"reference")}>{label}</button>)}</div><div className="editor-ai-tool" hidden={aiTool!=="request"}><div className="flow-request">
-            <label htmlFor="editor-flow-request">想怎么剪？</label>
-            <textarea
-              id="editor-flow-request"
-              aria-label="剪辑需求"
-              value={requirementDraft}
-              placeholder="例如：将第一个片段调为 1.5 倍速，或在该片段第 2 秒分割。"
-              onChange={(event) => setRequirementDraft(event.target.value)}
-            />
-            <button type="button" className="flow-primary"
-              disabled={editorAITaskBusy || !editorProject || !selectedAIProvider || !requirementDraft.trim()}
-              onClick={() => void runEditorTextTask()}
-            >{editorAITaskBusy ? "正在生成建议…" : "生成 AI 剪辑建议"}</button>
-            <small>{!editorProject ? "先建立时间线，再生成剪辑建议。"
-              : !selectedAIProvider ? "请登录并选择已连接的 AI 服务。"
-              : "可按明确的片段、时间或字幕生成建议。需求和当前时间线的文本信息会发给所选服务商。请先核对建议，再确认应用。"}</small>
-          </div>
-          {!requirementDialogOpen && requirementsReviewPanel}
-          <details className="advanced-settings flow-provider"><summary>{selectedAIProvider?"已选择 AI 服务":"选择 AI 服务"}</summary><div className="editor-ai-provider-first-screen">
+          )}<div className="flow-next"><button className="flow-link" type="button" onClick={()=>goFlow("materials")}>管理声音文件</button><button className="flow-secondary" type="button" onClick={()=>goFlow("assistant")}>使用 AI 辅助（可选）</button><button className="flow-primary" type="button" onClick={()=>goFlow("finish")}>前往精剪与导出</button></div></div></section><section className="editor-flow-stage" data-editor-stage="assistant" hidden={flowStage!=="assistant"} aria-labelledby="flow-assistant"><header className="flow-stage-heading"><span>03</span><div><h2 id="flow-assistant">AI 辅助剪辑</h2><p>可选，先生成建议，再由你审核执行。</p></div></header><div className="panel workflow-step-card ai-planning-step flow-card"><div className="flow-ai-context" role="status">{!editorProject?<><span>当前主视频轨为空，可直接用上传的素材生成待审核时间线。</span></>:!editorProject.tracks.some(t=>t.clips.length)?<><span>当前主视频轨为空，可直接用上传的素材生成待审核时间线。</span></>:editorProject.tracks.flatMap(t=>t.clips).some(c=>!assets.some(a=>a.id===c.assetId&&a.preview))?<><span>时间线已有片段，部分文件需要重新关联。</span><button className="flow-link" type="button" onClick={()=>goFlow("materials")}>关联素材</button></>:<span>时间线已就绪。建议与实际执行分开，所有候选都需要审核。</span>}</div><div className="flow-ai-tabs" role="tablist" aria-label="AI 辅助方式">{[["request","按需求剪辑"],["lyrics","按字幕选镜头"],["reference","参考视频风格"]].map(([id,label])=><button key={id} type="button" role="tab" aria-selected={aiTool===id} onClick={()=>setAiTool(id as "request"|"lyrics"|"reference")}>{label}</button>)}</div><div className="editor-ai-tool" hidden={aiTool!=="request"}><div className="flow-request"><label htmlFor="editor-flow-request">想怎么剪？</label><textarea id="editor-flow-request" aria-label="剪辑需求" value={requirementDraft} placeholder="例如：保留问诊镜头，删掉等待画面，保留原声。" onChange={e=>{setRequirementDraft(e.target.value);if(creativeIntentSession.intent&&e.target.value.trim()!==creativeIntentSession.sourceRequest)invalidateCreativeIntent(e.target.value,"需求已修改，请重新分析并确认保护范围。");}}/><button type="button" className="flow-primary" disabled={editorAITaskBusy||proposalBusy||!editorProject||(creativeIntentSession.status!=="READY_TO_PLAN"&&(!selectedAIProvider||!requirementDraft.trim()))} onClick={()=>creativeIntentSession.status==="READY_TO_PLAN"?generateProductionProposal():void runEditorTextTask("editor.creative_intent_parse",requirementDraft.trim())}>{editorAITaskBusy?"正在分析需求…":proposalBusy?"正在生成建议…":creativeIntentSession.status==="READY_TO_PLAN"?"生成待审核建议":"分析剪辑需求"}</button><small>{!editorProject?"先建立时间线，再让 AI 提出建议。":!selectedAIProvider&&creativeIntentSession.status!=="READY_TO_PLAN"?"选择 AI 服务后可分析需求；手动剪辑和本地画面匹配无需调用服务商。":creativeIntentSession.status==="READY_TO_PLAN"?"只生成建议，审核后才能执行。":"分析后先确认保护范围，再生成建议。"}</small></div>
+            {process.env.NEXT_PUBLIC_SUPABASE_URL === "http://127.0.0.1:39121" && editorProject && currentFrameVisionEvidence?.source === "LIVE_UPSTREAM" &&
+              <details className="advanced-settings">
+                <summary>使用已保存的真实观察规划分割</summary>
+                <p>播放核对后填写剪辑需求和两个连续的源范围（毫秒）。生成建议仅提交审核，保留原片段全部内容。</p>
+                <form ref={confirmedVisualSplitForm} onChange={() => { if (editorProposal?.confirmedVisualSplit) setProposalStaleMessage("输入已变化，请重新生成并审核分割建议。"); }}
+                  onSubmit={(event) => { event.preventDefault(); generateConfirmedVisualSplit(event.currentTarget); }}>
+                  <label>视觉分割需求 <textarea required name="confirmedRequirement" maxLength={240} defaultValue={requirementDraft} /></label>
+                  <label>片段 A 起点（ms） <input required name="aStart" type="number" min="0" step="1" /></label>
+                  <label>片段 A 终点（ms） <input required name="aEnd" type="number" min="1" step="1" /></label>
+                  <label>片段 B 起点（ms） <input required name="bStart" type="number" min="1" step="1" /></label>
+                  <label>片段 B 终点（ms） <input required name="bEnd" type="number" min="1" step="1" /></label>
+                  <button type="submit">确认源范围并生成分割建议</button>
+                </form>
+              </details>}
+<details className="advanced-settings flow-provider"><summary>{selectedAIProvider?"已选择 AI 服务":"选择 AI 服务"}</summary><div className="editor-ai-provider-first-screen">
           <AITaskProviderSelector
             disabled={editorAITaskBusy}
             onSelect={setSelectedAIProvider}
@@ -5329,7 +5829,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 />
                 <span>
                   <b>生成多个剪辑方案</b>
-                  <small>可选功能。开启后，MedClip 会生成 2–3 个满足当前保护约束的不同剪辑方案供你选择；方案在浏览器本地生成。</small>
+                  <small>可选功能。开启后，MedClip 会生成 2–3 个满足当前保护约束的不同剪辑方案供你选择；可能增加 AI 调用次数和处理时间，普通剪辑无需开启。</small>
                 </span>
               </label>
               <button
@@ -5338,18 +5838,29 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 onClick={generateProductionProposal}
                 type="button"
               >
-                {proposalBusy ? "正在生成本地建议…" : planGenerationMode === "MULTI_OPTION" ? "生成多个本地方案" : "生成基于保护约束的本地建议"}
+                {proposalBusy ? "正在生成本地建议…" : planGenerationMode === "MULTI_OPTION" ? "生成多个剪辑方案" : "生成 AI 剪辑建议"}
               </button>
               <small>{creativeIntentSession.status === "READY_TO_PLAN"
                 ? "仅生成待审核建议，不修改时间线，也不创建撤销记录。"
                 : "完成创作意图分析、保护确认和冲突决策后才可生成建议。"}</small>
+            </div><div aria-label="视频剪辑文本 AI 工具" className="ai-task-actions">
+              {editorAITaskActions.map((action) => <button
+                className="platform-secondary-button"
+                disabled={editorAITaskBusy || !selectedAIProvider}
+                key={action.id}
+                onClick={() => void runEditorTextTask(action.id)}
+                type="button"
+              >{editorAITaskBusy ? "处理中…" : action.label}</button>)}
             </div>
-            <dl aria-label="暂未启用的剪辑工具">
-              {unavailableEditorTools.map(([label, reason]) => (
-                <div key={label}><dt>{label}</dt><dd>{reason}</dd></div>
-              ))}
-            </dl>
-            <details className="advanced-settings requirement-advanced">
+{editorAIApplyResult && <EditorAIApplySummary result={editorAIApplyResult} />}
+<AITaskResultPreview
+              busy={editorAITaskBusy}
+              error={editorAITaskError}
+              result={editorAIPlan}
+              safetyNote="高级剪辑需求只会应用通过 MedClip 安全校验的白名单操作；其他 AI 规划仅供预览，您仍可继续手动编辑。"
+              title="AI 剪辑计划预览"
+            />
+<details className="advanced-settings requirement-advanced">
             <summary>高级剪辑需求{requirements ? "（已填写）" : ""}</summary>
             <div className="field">
               <button
@@ -5367,34 +5878,73 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 <em>{requirements ? "编辑" : "填写"}</em>
               </button>
             </div>
-          </details></details></div><div className="editor-ai-tool" hidden={aiTool!=="lyrics"}><p className="flow-visual-status" role="status">{!CLIP_TEST_ENABLED?"画面理解暂未开启，仍可手动剪辑。":matchingState==="loading"?"正在加载本站画面模型…":matchingState==="running"?"正在分析实际画面…":editorProject&&currentVideoSemanticEvidence(editorProject).length?"已有 "+currentVideoSemanticEvidence(editorProject).length+" 段视频分析，仍需核对镜头。":"尚未分析画面。只使用真实取样，无法可靠判断时不会强行推荐。"}</p>{CLIP_TEST_ENABLED && editorProject && <section className="editor-proposal-actions" aria-label="本地视觉匹配测试">
-              <label>选择字幕区间 <select aria-label="视觉匹配字幕区间" value={visualCaptionId || editorProject.captions[0]?.id || ""} onChange={event=>setVisualCaptionId(event.target.value)}>
-                {editorProject.captions.map(c=><option key={c.id} value={c.id}>{(c.startMs/1000).toFixed(3)}–{(c.endMs/1000).toFixed(3)}s，{c.text}</option>)}
-              </select></label>
-              <button type="button" className="platform-secondary-button" disabled={proposalBusy||!editorProject.captions.length} onClick={()=>void generateLocalVisualProposal()}>{proposalBusy?"正在分析实际画面…":"分析画面并推荐镜头"}</button>
-              <small>仅使用所选字幕的已有时间码。请先在精剪中按其起止分割目标片段；建议需逐条审核。</small>
-              <ClipEvidencePanel analyses={currentVideoSemanticEvidence(editorProject)} assets={editorProject.assets}/>
-            </section>}<details className="advanced-settings"><summary>音乐分段与节奏</summary><section aria-label="音乐与视频联动" className="music-video-linkage-panel">
+          </details></details></div><div className="editor-ai-tool" hidden={aiTool!=="lyrics"}>
+            <section className="subtitle-match-workspace" aria-label="字幕与视频匹配">
+              <div className="subtitle-match-status">
+                <p>{subtitleCues.length ? (subtitleName || "当前工程字幕") + " · " + subtitleCues.length + " 句 · "
+                  + (subtitleCues.some((cue) => cue.needsReview) ? "部分时间待核对" : subtitleCues.every((cue) => cue.lyricTimingSource) ? "已有校准时间" : "已有时间码")
+                  : "尚无已准备的字幕。"}{recognitionRange && " · 有效区间 " + recognitionRange.sourceInMs + "–" + recognitionRange.sourceOutMs + " ms"}</p>
+                <button type="button" className="flow-link" onClick={() => openSubtitleEditor()}>准备或校对字幕</button>
+              </div>
+              <MultiVideoMatchPanel key={visionUserId ?? "anonymous"}
+                videos={localVideoAssets.map((asset) => ({ id: asset.id, name: asset.name, file: asset.file!, url: asset.preview!, durationMs: Math.round((asset.duration ?? 0) * 1000) }))}
+                captions={editorProject?.captions ?? captionRecords} ownerUserId={visionUserId} classify={requestImageClassification}
+                lyrics={musicVideoLyricsDraft}
+                timelineClips={editorProject?.tracks.filter((track) => track.type === "video").flatMap((track) => track.clips) ?? []}
+                song={audioMode === "external" ? effectiveSong : undefined} onEditLyrics={openSubtitleLyrics} onAddMedia={() => goFlow("materials")}
+                onPlan={(...input) => {
+                  try { return generateSemanticReorder(...input); }
+                  catch (error) {
+                    setProposalReviewError(error instanceof Error ? error.message : "当前时间线存在冲突。");
+                    throw error;
+                  }
+                }} onInvalidate={() => { if (editorProposal?.semanticReorder) setProposalStaleMessage("排序需求已变化，请重新生成建议。"); }} />
+              <details className="advanced-settings">
+                <summary>高级画面分析</summary>
+                <div className="vision-understanding-content">
+                  {!frameVisionAsset && <p>添加可播放的视频后，可查看取样和画面证据。</p>}
+                  {frameVisionAsset?.preview && frameVisionAsset.file && <>
+                  {frameVisionAssets.length > 1 && <label>关键帧视频素材
+                    <select value={frameVisionAsset.id} onChange={(event) => {
+                      setFrameVisionAssetId(event.target.value);
+                      setFrameVisionEvidence(null);
+                    }}>
+                      {frameVisionAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+                    </select>
+                  </label>}
+                  <FrameVisionPanel key={`${visionUserId ?? "anonymous"}:${frameVisionAsset.preview}`} assetId={frameVisionAsset.id}
+                    sourceUrl={frameVisionAsset.preview} durationMs={Math.round((frameVisionAsset.duration ?? 0) * 1000)}
+                    sourceFile={frameVisionAsset.file}
+                    onEvidence={setFrameVisionEvidence} />
+                  <LocalVideoSearchPanel key={`local-search:${visionUserId ?? "anonymous"}:${frameVisionAsset.preview}`}
+                    assetId={frameVisionAsset.id} sourceUrl={frameVisionAsset.preview} sourceFile={frameVisionAsset.file}
+                    durationMs={Math.round((frameVisionAsset.duration ?? 0) * 1000)} ownerUserId={visionUserId}
+                    observation={currentFrameVisionEvidence} initialRequirement={requirementDraft}
+                    captions={editorProject?.captions ?? captionRecords} lyrics={musicVideoLyricsDraft} onEditLyrics={openSubtitleLyrics}
+                    timelineClips={editorProject?.tracks.filter((track) => track.type === "video").flatMap((track) => track.clips) ?? []}
+                    classify={requestImageClassification} onUseCandidate={prefillVisualSplit} />
+                  </>}
+                  <p className="flow-visual-status" role="status">{!CLIP_TEST_ENABLED?"画面理解暂未开启，仍可手动剪辑。":matchingState==="loading"?"正在加载本站画面模型…":matchingState==="running"?"正在分析实际画面…":editorProject&&currentVideoSemanticEvidence(editorProject).length?"已有 "+currentVideoSemanticEvidence(editorProject).length+" 段视频分析，仍需核对镜头。":"尚未分析画面。只使用真实取样，无法可靠判断时不会强行推荐。"}</p>{CLIP_TEST_ENABLED && editorProject && <section className="editor-proposal-actions" aria-label="本地视觉匹配测试">
+                    <label>选择字幕区间 <select aria-label="视觉匹配字幕区间" value={visualCaptionId || editorProject.captions[0]?.id || ""} onChange={event=>setVisualCaptionId(event.target.value)}>
+                      {editorProject.captions.map(c=><option key={c.id} value={c.id}>{(c.startMs/1000).toFixed(3)}–{(c.endMs/1000).toFixed(3)}s，{c.text}</option>)}
+                    </select></label>
+                    <button type="button" className="platform-secondary-button" disabled={proposalBusy||!editorProject.captions.length} onClick={()=>void generateLocalVisualProposal()}>{proposalBusy?"正在分析实际画面…":"分析画面并推荐镜头"}</button>
+                    <small>仅使用所选字幕的已有时间码。请先在精剪中按其起止分割目标片段；建议需逐条审核。</small>
+                    <ClipEvidencePanel analyses={currentVideoSemanticEvidence(editorProject)} assets={editorProject.assets}/>
+                  </section>}
+                </div>
+              </details>
+            </section><details className="advanced-settings"><summary>音乐分段与节奏</summary><section aria-label="音乐与视频联动" className="music-video-linkage-panel">
             <header>
               <div><b>音乐与视频联动</b><span>使用当前编辑器音频、歌词和已上传视频素材生成待审核建议</span></div>
               <button disabled={musicVideoBusy || !editorProject} onClick={analyzeMusicVideoLinkage} type="button">
                 {musicVideoBusy ? "正在分析…" : "分析并匹配"}
               </button>
             </header>
-            <label className="music-video-lyrics-field">
-              <span>歌词（每行一条；留空时使用当前字幕时间证据）</span>
-              <textarea
-                aria-label="音乐与视频联动歌词"
-                onChange={(event) => setMusicVideoLyricsDraft(event.target.value)}
-                maxLength={10_000}
-                placeholder={editorProject?.captions.length ? `已检测到 ${editorProject.captions.length} 条当前字幕时间证据` : "粘贴歌词，每行一条"}
-                rows={3}
-                value={musicVideoLyricsDraft}
-              />
-            </label>
+            <button type="button" className="flow-link" onClick={openSubtitleLyrics}>编辑本次使用的普通歌词</button>
             <div className="music-video-input-status" aria-live="polite">
               <span>音频：{audios.length ? `${audios[selectionAudioIndex]?.name ?? audios[0].name}，${formatDuration((editorProject?.audioSelection.selectedDurationMs ?? 0) / 1_000)}` : "缺少音频"}</span>
-              <span>歌词：{musicVideoLyricsDraft.trim() ? "已提供（粗略均分时间）" : editorProject?.captions.length ? `当前字幕证据 ${editorProject.captions.length} 条` : "缺少歌词/证据"}</span>
+              <span>歌词：{musicVideoLyricsDraft.trim() ? "已提供（可推荐画面，无时间码）" : editorProject?.captions.length ? `当前字幕证据 ${editorProject.captions.length} 条` : "缺少歌词/证据"}</span>
               <span>视频素材：{editorProject?.assets.filter((asset) => asset.kind === "视频").length ? `${editorProject.assets.filter((asset) => asset.kind === "视频").length} 个` : "缺少视频素材"}</span>
               <span>可用场景证据：{editorProject && currentVideoSemanticEvidence(editorProject).some((analysis) => editorProject.assets.some((asset) => asset.id === analysis.assetId && asset.kind === "视频")) ? `${currentVideoSemanticEvidence(editorProject).filter((analysis) => editorProject.assets.some((asset) => asset.id === analysis.assetId && asset.kind === "视频")).reduce((count, analysis) => count + analysis.segments.length, 0)} 个` : "无可用语义证据"}</span>
             </div>
@@ -5523,15 +6073,25 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               optionSet={collaborativeOptionSet}
               selectedOptionId={selectedCollaborativeOptionId}
             />
-<PlanEvidencePanel
+<div ref={planReviewRegion} tabIndex={-1} aria-label="剪辑方案审核"><PlanEvidencePanel
             constraintResolution={creativeIntentSession.resolution}
+            visualRevisions={CLIP_TEST_ENABLED ? currentVisualRevisions() : undefined}
+            visualFrames={CLIP_TEST_ENABLED ? visualReviewByAsset.current : undefined}
             evidence={reviewedPlanEvidence ?? editorProposal?.planEvidence ?? null}
+            frameVisionEvidence={currentFrameVisionEvidence}
             showDetailedScores={!musicVideoResult && !(editorProposal ?? reviewedEvidenceProposal)?.proposalId.startsWith("reference-style-proposal-v1-")}
             evaluation={editorEvaluation}
             executionBusy={proposalExecutionBusy}
             negotiationReport={creativeIntentSession.feasibilityReport}
             negotiationState={creativeIntentSession.negotiationState}
             onExecuteReviewed={executeApprovedProposal}
+            onEditCoverage={() => {
+              setAiTool("lyrics");
+              requestAnimationFrame(() => {
+                const detail = document.getElementById("lyric-coverage-edit");
+                if (detail instanceof HTMLDetailsElement) { detail.open = true; detail.focus(); }
+              });
+            }}
             onExecuteReviewedRepair={executeApprovedRepair}
             onGenerateResolvedProposal={generateProductionProposal}
             onRepairReviewDecision={handleRepairReviewDecision}
@@ -5544,40 +6104,11 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
             repairReview={editorRepairReview}
             review={editorProposalReview}
             staleMessage={proposalStaleMessage}
-          />
+          /></div>
 <EditorDecisionExplanationPanel
             explanations={decisionExplanations}
             selectedProtectionClauseId={selectedProtectionClauseId}
-          /></div></section><section className="editor-flow-stage" data-editor-stage="finish" hidden={flowStage!=="finish"} aria-labelledby="flow-finish"><header className="flow-stage-heading"><span>04</span><div><h2 id="flow-finish">精剪与导出</h2><p>检查画面、声音和字幕，再导出成片。</p></div></header><div className="flow-finish-actions">
-            <button className="flow-primary" type="button"
-              disabled={!canPrepareEditor || (needsInitialTimeline && !canGenerate)}
-              onClick={() => void startJob(true)}
-            >{startingJob ? "正在建立时间线…" : needsInitialTimeline ? "建立时间线并打开精剪" : "打开精剪"}</button>
-            {needsInitialTimeline && !canGenerate ? (
-              <small role="status">{initialTimelineHint}</small>
-            ) : hasUnlinkedTimelineAssets ? (
-              <small role="status">时间线已保留。请重新关联原文件以恢复预览。</small>
-            ) : editorProject && !hasVisualTimeline && !needsInitialTimeline ? (
-              <small>当前时间线为空，可以打开精剪并添加片段。</small>
-            ) : (
-              <small>在画布预览，在时间线选择对象，在属性中调整。</small>
-            )}
-            {needsInitialTimeline && initialVisualAssets.length > 0 && !hasUnlinkedInitialAssets && (
-              <label className="consent">
-                <input checked={consent} onChange={event => setConsent(event.target.checked)} type="checkbox" />
-                <span>我确认拥有上传素材和音频的使用权，内容不涉及患者隐私或未经授权的个人信息。</span>
-              </label>
-            )}
-            {(hasUnlinkedTimelineAssets || (needsInitialTimeline && !canGenerate)) && (
-              <button className="flow-link" type="button" onClick={() => goFlow("materials")}>
-                {hasUnlinkedTimelineAssets || hasUnlinkedInitialAssets ? "重新关联原文件" : "返回添加素材"}
-              </button>
-            )}
-            {editorProject && !hasVisualTimeline && !needsInitialTimeline && canGenerate && (
-              <button className="flow-secondary" type="button"
-                onClick={() => void startJob(true, true)}>用已关联素材建立时间线</button>
-            )}
-          </div><div className="flow-finish-grid"><section className="result-section" id="workflow">
+          /></div></section><section className="editor-flow-stage" data-editor-stage="finish" hidden={flowStage!=="finish"} aria-labelledby="flow-finish"><header className="flow-stage-heading"><span>04</span><div><h2 id="flow-finish">精剪与导出</h2><p>检查画面、声音和字幕，再导出成片。</p></div></header><div className="flow-finish-actions">{editorProject?<button className="flow-primary" type="button" onClick={()=>setEditorOpen(true)}>打开精剪</button>:<button className="flow-primary" type="button" onClick={()=>goFlow("materials")}>先添加素材并建立时间线</button>}<small>{editorProject?"在画布预览，在时间线选择对象，在属性中调整。":"仅上传视频即可开始，声音和字幕都可稍后设置。"}</small></div><div className="flow-finish-grid"><section className="result-section" id="workflow">
         <div className="result-heading">
           <div>
             <h3>当前预览</h3>
@@ -5587,7 +6118,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
         <div className="result-grid">
           <div className={`preview-frame preview-${ratio.replace(":", "")} ${previewPlaying ? "is-playing" : ""}`}>
             <div
-              className="preview-stage" style={{aspectRatio:`${outputCanvasSize(ratio).width} / ${outputCanvasSize(ratio).height}`}}
+              className="preview-stage"
               onClick={jobState === "done" ? togglePreviewPlayback : undefined}
               onKeyDown={jobState === "done" ? (event) => {
                 if (event.key === "Enter" || event.key === " ") {
@@ -5763,20 +6294,18 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           </div>
 
         </div>
-      </section><div className="flow-output-column"><OutputCanvasSettings ratio={editorProject?.ratio ?? ratio} disabled={renderState==="rendering"} fit={editorProject?(new Set(editorProject.tracks.flatMap(t=>t.clips).map(c=>c.transform.fit)).size===1?editorProject.tracks.flatMap(t=>t.clips)[0]?.transform.fit??"mixed":"mixed"):(fillMode==="居中留黑边"?"contain":"cover")} onChange={(nextRatio,fit)=>{try{if(editorProject){const next=changeOutputCanvas(editorProject,nextRatio,fit,Boolean(activeConstraintSet));const guard=guardManualTimelineMutationV1({currentProject:editorProject,candidateProject:next,constraintSet:activeConstraintSet??undefined});if(guard.status!=="ALLOWED")throw Error("该画面调整受到保护约束限制，请核对保护范围。");handleEditorProjectChange({...next,updatedAt:new Date().toISOString()});}else{setRatio(nextRatio);if(fit)setFillMode(fit==="contain"?"居中留黑边":"自动裁切铺满");clearRenderedVideo();}}catch(e){setNotice((e as Error).message);throw e;}}}/><details className="advanced-settings flow-output-settings"><summary>成片设置</summary><div className="editor-output-settings">
-          <details className="advanced-settings output-advanced">
-            <summary>高级画面与字幕设置</summary>
-            <div className="field">
-              <label htmlFor="subtitle">字幕样式</label>
-              <select id="subtitle" onChange={(event) => setSubtitle(event.target.value)} value={subtitle}>
-                <option>白字黑描边</option>
-                <option>白字半透明底</option>
-                <option>医疗蓝重点高亮</option>
-                <option>不添加字幕</option>
-              </select>
-              <div className="subtitle-sample">{subtitlePreview}</div>
+      </section><div className="flow-output-column"><details className="advanced-settings flow-output-settings"><summary>成片设置</summary><div className="editor-output-settings">
+            <div className="field output-ratio-field">
+              <label>输出画幅</label>
+            <div className="segmented">
+              {OUTPUT_ASPECT_RATIOS.map((item) => (
+                <button className={ratio === item ? "selected" : ""} key={item} onClick={() => changeOutputRatio(item)} disabled={renderState === "rendering"} type="button">
+                  <span className={`ratio-shape ratio-${item.replace(":", "")}`} />
+                  {item}
+                </button>
+              ))}
             </div>
-          </details>
+          </div>
 
           <div className="field duration-match-field">
             <label>音画时长匹配</label>
@@ -5835,6 +6364,32 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               </div>
             )}
           </div>
+
+
+          <details className="advanced-settings output-advanced">
+            <summary>高级画面与字幕设置</summary>
+            <div className="field">
+              <label htmlFor="fill-mode">竖版素材处理</label>
+              <select id="fill-mode" onChange={(event) => setFillMode(event.target.value)} value={fillMode}>
+                <option>智能适配</option>
+                <option>居中留黑边</option>
+                <option>模糊背景填充</option>
+                <option>自动裁切铺满</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="subtitle">字幕样式</label>
+              <select id="subtitle" onChange={(event) => setSubtitle(event.target.value)} value={subtitle}>
+                <option>白字黑描边</option>
+                <option>白字半透明底</option>
+                <option>医疗蓝重点高亮</option>
+                <option>不添加字幕</option>
+              </select>
+              <div className="subtitle-sample">{subtitlePreview}</div>
+            </div>
+          </details>
+
           </div></details><section className="panel preview-generate-step flow-card"><div className="compact-project-summary">
             <span>{targetDuration ? formatDuration(targetDuration) : "等待素材"}</span>
             <span>{audioModes[audioMode]}</span>
@@ -5887,6 +6442,8 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   <div className="rendered-output-actions">
                     
                     <a download={`医学科普成片-${Date.now()}.webm`} href={renderedVideoUrl}>下载完整视频</a>
+                    {savedFinalUrl === renderedVideoUrl ? <a href="/music#my-works">前往我的作品管理成片</a> :
+                      <button type="button" className="flow-secondary" onClick={() => setSaveFinalDialog(true)}>保存成片到我的作品</button>}
                   </div>
                 </div>
               </div>
@@ -5911,7 +6468,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 </div>
               </div>
             )}
-          </div></section><details className="advanced-settings"><summary>重新建立时间线</summary><p>会按当前素材重新排列画面；现有字幕时间码保留，请先确认。</p><button type="button" className="flow-secondary" disabled={!canGenerate||startingJob||Boolean(activeConstraintSet)} onClick={() => { if (window.confirm("按当前素材重建画面会替换已有片段。确定继续？")) void startJob(true, true); }}>按当前素材重新建立</button>{activeConstraintSet&&<small>当前有保护内容，请先在精剪中调整。</small>}</details></div></div></section></section>
+          </div></section><details className="advanced-settings"><summary>重新建立时间线</summary><p>会按当前素材重新排列画面；现有字幕时间码保留，请先确认。</p><button type="button" className="flow-secondary" disabled={!canGenerate||startingJob||Boolean(activeConstraintSet)} onClick={()=>void startJob(true)}>按当前素材重新建立</button>{activeConstraintSet&&<small>当前有保护内容，请先在精剪中调整。</small>}</details></div></div></section></section>
 
       {requirementDialogOpen && (
         <div
@@ -5967,9 +6524,10 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                   rows={10}
                   value={requirementDraft}
                 />
-                {!editorProject && <p className="editor-ai-dialog-hint">请先建立时间线，再生成待审核的剪辑建议。</p>}
+                {!editorProject && <p className="editor-ai-dialog-hint">请先生成剪辑预览，AI 才能在真实时间线上安全应用需求。</p>}
                 {editorProject && !selectedAIProvider && <p className="editor-ai-dialog-hint">请先在页面顶部选择已连接的 AI 服务。</p>}
-                {requirementsReviewPanel}
+                {editorAITaskError && <p className="editor-ai-dialog-error" role="alert">{editorAITaskError}</p>}
+                {editorAIApplyResult && <EditorAIApplySummary result={editorAIApplyResult} />}
                 <div className="example-requirements">
                   <span>快速添加：</span>
                   {[
@@ -6002,7 +6560,6 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
                 onClick={() => {
                   setRequirementDraft("");
                   setRequirements("");
-                  setRequirementsReview(null);
                   setEditorAIApplyResult(null);
                   setEditorAITaskError(null);
                   invalidateCreativeIntent("", "原始要求已清除，请重新分析创作意图。");
@@ -6014,12 +6571,24 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               <div>
                 <button className="secondary" onClick={() => setRequirementDialogOpen(false)} type="button">取消</button>
                 <button
-                  className="primary ai-apply-button"
+                  className="primary"
                   disabled={editorAITaskBusy || !selectedAIProvider || !editorProject || !requirementDraft.trim()}
-                  onClick={() => void runEditorTextTask()}
+                  onClick={() => void runEditorTextTask("editor.creative_intent_parse", requirementDraft.trim())}
                   type="button"
                 >
-                  {editorAITaskBusy ? "正在生成建议…" : "解析剪辑需求"}
+                  {editorAITaskBusy ? "AI 正在分析…" : "分析创作意图"}
+                </button>
+                <button
+                  className="primary ai-apply-button"
+                  disabled={editorAITaskBusy || !selectedAIProvider || !editorProject || !requirementDraft.trim()}
+                  onClick={() => {
+                    const nextRequirement = requirementDraft.trim();
+                    setRequirements(nextRequirement);
+                    void runEditorTextTask("editor.requirements_parse", nextRequirement);
+                  }}
+                  type="button"
+                >
+                  {editorAITaskBusy ? "AI 正在分析…" : "AI 分析并应用"}
                 </button>
                 <button
                   className="primary"
@@ -6045,8 +6614,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
       {editorProject && (
         <TimelineEditor
           visible={editorOpen}
-          outputSettingsDisabled={renderState==="rendering"}
-          audioMode={audioMode}
+          outputRatioLocked={renderState === "rendering"}
           activeConstraintSet={activeConstraintSet ?? undefined}
           creativeIntent={creativeIntentSession.intent}
           confirmedBindings={creativeIntentSession.confirmedBindings}
@@ -6060,7 +6628,7 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
               audio.pause();
               return undefined;
             }
-            return audioMode === "external" ? Math.max(0, position - audioSelection.sourceInMs / 1000) : undefined;
+            return audioMode === "external" ? Math.max(0, (position - audioSelection.sourceInMs / 1000) / primarySongRate) : undefined;
           }}
           onClose={() => {
             setEditorOpen(false);
@@ -6072,20 +6640,30 @@ function EditorWorkspace({ userId }: { userId: string | null }) {
           onPreviewTimeChange={handleEditorPreviewTimeChange}
           onInitialUndoConsumed={() => setEditorAIUndoProject(null)}
           onImportSecondaryAudio={importSecondaryAudio}
-          onDownloadSubtitles={downloadSubtitleFile}
           onProjectChange={handleEditorProjectChange}
           onConstraintBlocked={(message) => setNotice(message)}
           onConstraintBlockedResult={setBlockedExplanationResult}
           onProtectionAnnotationSelect={(annotation: ProtectedTimelineAnnotationV1) => setSelectedProtectionClauseId(annotation.sourceClauseId)}
           onRender={() => {setEditorOpen(false);goFlow("finish");}}
+          onSaveWork={() => setSaveDialog(true)}
+          cloudWork={!!cloud}
           project={editorProject}
           renderLabel="前往导出"
           secondaryAudioSources={secondaryAudioSources}
         />
       )}
 
-      {notice && <div className="toast"><CheckIcon /> {notice}</div>}
+      {saveFinalDialog && renderedVideoUrl && <VideoProjectSaveDialog finalVideo title="视频成片" authenticated={!!visionUserId} onClose={() => setSaveFinalDialog(false)}
+        onSave={async (title) => {
+          if (!visionUserId || !renderedVideoUrl.startsWith("blob:")) throw new Error("请登录并重新生成待保存的成片。");
+          const media = await fetch(renderedVideoUrl).then((response) => response.blob());
+          await saveFinalVideoDraft(title, new File([media], "成片.webm", { type: "video/webm" }), visionUserId);
+          setSavedFinalUrl(renderedVideoUrl);
+          setNotice("私有成片已保存。可在「我的作品」播放。");
+        }} />}
+      {saveDialog && editorProject && <VideoProjectSaveDialog title={cloudWork?.title ?? editorProject.title} authenticated={!!visionUserId}
+        onSave={saveCurrentVideoProject} onClose={() => setSaveDialog(false)} />}
+      {notice && <div className="toast" role="status"><CheckIcon /> {notice}</div>}
     </main>
   );
 }
-

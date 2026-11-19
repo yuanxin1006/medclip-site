@@ -44,3 +44,8 @@ body.medclip-app { background:var(--mc-page); color:var(--mc-text); font-family:
 .medclip-app .platform-page .ai-task-safety-note { border-color:var(--mc-border); }
 @media(max-width:840px) { .medclip-app .platform-page { padding-top:36px; } .medclip-app .platform-page-heading { align-items:flex-start; flex-direction:column; } }
 @media(prefers-reduced-motion:reduce) { .medclip-app :is(.platform-page,.platform-header,.platform-modal,.ai-delete-dialog) * { transition:none!important; animation:none!important; scroll-behavior:auto!important; } }
+.medclip-app #my-works { scroll-margin-top:90px; }
+.work-card-actions a { display:inline-flex; align-items:center; border:var(--mc-hairline) solid var(--mc-border); border-radius:var(--mc-radius-md); background:var(--lime-3); padding:8px 12px; color:var(--mc-text); font-weight:650; text-decoration:none; }
+dialog.platform-modal::backdrop { background:color-mix(in srgb,var(--sand-12) 45%,transparent); }
+dialog.platform-modal { width:min(480px,calc(100% - 32px)); max-height:calc(100dvh - 32px); box-sizing:border-box; overflow:auto; }
+.work-video-cover { display:grid; place-items:center; min-height:72px; border-radius:var(--mc-radius-md); background:var(--lime-3); color:var(--lime-11); }

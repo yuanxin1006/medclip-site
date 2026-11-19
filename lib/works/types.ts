@@ -1,3 +1,5 @@
+import type { SavedVideoProject } from "./video-project";
+
 export type WorkAssetType = "image" | "video" | "audio";
 
 export type Work = {
@@ -6,6 +8,8 @@ export type Work = {
   title: string;
   body: string;
   source_music_track_id: string | null;
+  video_project?: SavedVideoProject | null;
+  is_video_export?: boolean;
   published: boolean;
   created_at: string;
   updated_at: string;

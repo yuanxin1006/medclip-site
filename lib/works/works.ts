@@ -7,6 +7,7 @@ import {
   readWorkMediaDurationSeconds,
   validateWorkAssetFile,
 } from "./files";
+import type { SavedVideoProject } from "./video-project";
 import { runWorkDeletionStages } from "./consistency";
 import type {
   CreateWorkInput,
@@ -51,7 +52,9 @@ export class WorkDeletionError extends WorkDataError {
 }
 
 function messageFrom(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
+  return "请求未完成，请稍后重试。";
 }
 
 function fail(action: string, error: unknown): never {
@@ -123,16 +126,6 @@ async function getOwnedWorkRow(user: User, id: string): Promise<Work> {
   return data as Work;
 }
 
-export async function getPublishedWorks(): Promise<WorkWithAssets[]> {
-  const { data, error } = await getSupabaseBrowserClient()
-    .from("works")
-    .select("*")
-    .eq("published", true)
-    .order("created_at", { ascending: false });
-  if (error) fail("读取公开作品", error);
-  return hydrateWorks((data ?? []) as Work[]);
-}
-
 export async function getOwnWorks(): Promise<WorkWithAssets[]> {
   const user = await requireCurrentUser();
   const { data, error } = await getSupabaseBrowserClient()
@@ -150,8 +143,31 @@ export async function getOwnWork(id: string): Promise<WorkWithAssets> {
   return (await hydrateWorks([work]))[0];
 }
 
-export async function createWorkDraft(input: CreateWorkInput): Promise<Work> {
+export async function saveVideoProject(input: {
+  title: string;
+  project: SavedVideoProject;
+  ownerId: string;
+  existing?: Pick<Work, "id" | "updated_at">;
+}): Promise<Pick<Work, "id" | "updated_at" | "title">> {
+  const title = input.title.trim();
+  if (!title || title.length > 200) throw new WorkDataError("请输入 1–200 字的作品名称。");
   const user = await requireCurrentUser();
+  if (user.id !== input.ownerId) throw new WorkDataError("登录账号已变化，请重新打开作品。");
+  const table = getSupabaseBrowserClient().from("works");
+  const changes = { title, video_project: input.project };
+  const query = input.existing
+    ? table.update(changes).eq("id", assertUuid(input.existing.id, "workId")).eq("user_id", user.id)
+      .eq("published", false).eq("updated_at", input.existing.updated_at)
+    : table.insert({ ...changes, user_id: user.id });
+  const { data, error } = await query.select("id, updated_at, title").maybeSingle();
+  if (error) fail("保存视频作品", error);
+  if (!data) throw new WorkDataError("作品已更新、删除或无法访问。请重新打开后再保存。");
+  return data;
+}
+
+export async function createWorkDraft(input: CreateWorkInput & { is_video_export?: true }, ownerId?: string): Promise<Work> {
+  const user = await requireCurrentUser();
+  if (ownerId && user.id !== ownerId) throw new WorkDataError("登录状态已变化，请重新打开保存窗口。");
   const title = input.title.trim();
   if (!title) throw new WorkDataError("作品标题不能为空。");
   const { data, error } = await getSupabaseBrowserClient()
@@ -161,6 +177,7 @@ export async function createWorkDraft(input: CreateWorkInput): Promise<Work> {
       title,
       body: input.body?.trim() ?? "",
       source_music_track_id: input.source_music_track_id ?? null,
+      ...(input.is_video_export ? { is_video_export: true } : {}),
     })
     .select("*")
     .single();
@@ -258,14 +275,20 @@ export async function removeWorkAsset(assetId: string): Promise<void> {
   if (rowError) throw new WorkPartialFailureError("附件文件已删除，但数据库记录删除失败。请刷新后重试。", false, rowError);
 }
 
-export async function publishWork(id: string): Promise<Work> {
-  const user = await requireCurrentUser();
-  const work = await getOwnedWorkRow(user, id);
-  const assets = await getAssetsByWorkIds([work.id]);
-  if (!work.title.trim() || (!work.body.trim() && assets.length === 0 && !work.source_music_track_id)) {
-    throw new WorkDataError("发布前必须填写标题，并提供正文或至少一个媒体附件。");
+export const MAX_PUBLISHED_VIDEO_BYTES = 50_000_000;
+
+export async function saveFinalVideoDraft(title: string, file: File, ownerId: string) {
+  const { assetType } = validateWorkAssetFile(file);
+  if (assetType !== "video" || file.size > MAX_PUBLISHED_VIDEO_BYTES) throw new WorkDataError("成片需要可播放的 WebM 或 MP4，最大 50 MB。");
+  const draft = await createWorkDraft({ title, is_video_export: true }, ownerId);
+  try {
+    await uploadWorkAsset(draft.id, file, 0);
+    return draft;
+  } catch (error) {
+    try { await deleteWork(draft.id); }
+    catch { throw new WorkDataError("成片上传失败，未发布。请到「我的作品」处理未完成的草稿。", error); }
+    throw error;
   }
-  return updateWorkDraft(work.id, { published: true });
 }
 
 export async function deleteWork(id: string): Promise<WorkDeletionResult> {
@@ -357,27 +380,4 @@ export async function deleteWork(id: string): Promise<WorkDeletionResult> {
     },
   });
   return result;
-}
-
-export async function createSignedWorkAssetUrls(
-  assets: WorkAsset[],
-  expiresInSeconds = 3600,
-): Promise<{ urls: Record<string, string>; errors: Record<string, string> }> {
-  if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < 60 || expiresInSeconds > 86400) {
-    throw new WorkDataError("Signed URL 有效期必须为 60 到 86400 秒之间的整数。");
-  }
-  const paths = [...new Set(assets.map((asset) =>
-    assertCanonicalWorkAssetPath(asset.storage_path, asset.user_id, asset.work_id, asset.id)))];
-  if (paths.length === 0) return { urls: {}, errors: {} };
-  const { data, error } = await getSupabaseBrowserClient().storage.from("work-media").createSignedUrls(paths, expiresInSeconds);
-  if (error) fail("创建作品媒体读取链接", error);
-  const urls: Record<string, string> = {};
-  const errors: Record<string, string> = {};
-  for (const [index, item] of (data ?? []).entries()) {
-    const path = item.path ?? paths[index];
-    if (!path) continue;
-    if (item.signedUrl) urls[path] = item.signedUrl;
-    else errors[path] = item.error ?? "无法创建签名链接";
-  }
-  return { urls, errors };
 }

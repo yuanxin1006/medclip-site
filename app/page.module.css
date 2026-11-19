@@ -217,3 +217,12 @@
 .button:hover:not(:disabled):not([aria-disabled="true"]) { box-shadow:none; }
 .heroVisual { background:linear-gradient(145deg,var(--lime-2),var(--lime-4)); }
 @media(max-width:620px) { .page { min-height:calc(100vh - 69px); } }
+.showcase { max-width:1240px; margin:48px auto 0; padding:0 clamp(18px,4vw,50px); color:var(--home-ink); }
+.showcase > header { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+.showcase > h3 { margin:24px 0 12px; }
+.showcase [data-showcase-grid] { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:14px; }
+.showcase article { min-width:0; display:grid; align-content:start; gap:10px; padding:14px; border:var(--mc-hairline) solid var(--home-line); border-radius:var(--mc-radius-lg); background:var(--home-card); overflow-wrap:anywhere; }
+.showcase article h4,.showcase article p { margin:0; }
+.showcase article audio,.showcase article video { width:100%; max-width:100%; }
+.showcase article video { aspect-ratio:16/9; background:var(--olive-12); object-fit:contain; }
+.showcase a { justify-self:start; color:var(--lime-11); }

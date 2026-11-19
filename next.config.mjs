@@ -7,10 +7,8 @@ const nextConfig = {
   },
   webpack(config, { dev }) {
     if (!dev) {
-      // Transformers.js statically references its packaged ONNX WASM, so Webpack
-      // emits a 21.6 MB duplicate even though the worker sets wasmPaths first.
-      // Keep the module reference in the bundle but suppress file emission;
-      // production ASR requires the explicit, hash-checked asset host.
+      // Preserve the published build guard: the worker uses explicit,
+      // hash-checked WASM URLs, so the bundled 21.6 MB duplicate is unused.
       config.module.rules.push({
         test: /ort-wasm-simd-threaded\.jsep\.wasm$/,
         type: "asset/resource",
@@ -26,5 +24,3 @@ const nextConfig = {
 };
 
 export default nextConfig;
-
-

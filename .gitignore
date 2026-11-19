@@ -14,3 +14,12 @@ test-artifacts
 
 # Verified local CLIP assets are prepared separately; never commit weights.
 /public/medclip-clip/
+
+# Private integration state and local experiment resources
+.netlify/
+.openai/
+b2-api*/
+*-evidence/
+/public/phase*-fixtures/
+/public/medclip-asr/
+/public/medclip-clip/

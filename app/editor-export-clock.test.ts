@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {exportFrameTimes,exportSegmentIndexAt,exportVisibleSpans,exportHasUnitSpeed,exportSampleRange} from './editor-export-clock.ts';
+import {exportFrameTimes,exportSegmentIndexAt,exportVisibleSpans,exportHasUnitSpeed,exportSampleRange,exactSongSampleRange} from './editor-export-clock.ts';
 const segments=[{assetId:'a',start:0,end:1.76,sourceStart:0,sourceEnd:1.76},{assetId:'a',start:1.76,end:3.52,sourceStart:3.52,sourceEnd:5.28},{assetId:'a',start:3.52,end:5.28,sourceStart:1.76,sourceEnd:3.52},{assetId:'b',start:5.28,end:7.04,sourceStart:0,sourceEnd:1.76}];
 test('reordered clips use half-open output boundaries, independently of source order',()=>{
  assert.equal(exportSegmentIndexAt(segments,1.759999),0);assert.equal(exportSegmentIndexAt(segments,1.76),1);assert.equal(exportSegmentIndexAt(segments,3.52),2);assert.equal(exportSegmentIndexAt(segments,7.04),-1);
@@ -19,4 +19,10 @@ test('unsupported original-audio tempo is rejected without changing the source s
 });
 test('frame scheduling does not fabricate source frames for an intentional empty timeline interval',()=>{
  const s=[{assetId:'a',start:0,end:1},{assetId:'b',start:2,end:3}];assert.equal(exportSegmentIndexAt(s,1.5),-1);assert.deepEqual(exportVisibleSpans(s,3),[{start:0,end:1,index:0},{start:1,end:2,index:-1},{start:2,end:3,index:1}]);
+});
+test("nonzero independent song trim addresses exactly the samples exported at 1×",()=>{
+  assert.deepEqual(exactSongSampleRange({sourceInMs:60000,sourceOutMs:120000},60,48000,12624000),
+    {start:2880000,end:5760000});
+  assert.throws(()=>exactSongSampleRange({sourceInMs:60000,sourceOutMs:120000},60,48000,5759999), /不一致/);
+  assert.throws(()=>exactSongSampleRange({sourceInMs:60000,sourceOutMs:120000},59.999,48000,12624000), /不一致/);
 });

@@ -15,8 +15,8 @@ import {
   type EditorProject,
   type TimelineClip,
 } from "./editor-core.ts";
+import { applyTimelineAssembly, type AssemblyBindings } from "./editor-timeline-assembly.ts";
 import type { ConstraintSetV1 } from "./editor-constraints.ts";
-import { visualTimelineClips } from "./editor-local-media.ts";
 import {
   ConstraintEnforcementBlockedError,
   candidateProjectForReorderV1,
@@ -39,7 +39,7 @@ export const EXECUTABLE_EDITOR_ACTION_TYPES = [
   "SET_CAPTION_TEXT",
 ] as const;
 
-export type ExecutableEditorActionType = typeof EXECUTABLE_EDITOR_ACTION_TYPES[number];
+export type ExecutableEditorActionType = typeof EXECUTABLE_EDITOR_ACTION_TYPES[number] | "INSERT_VIDEO_CLIP" | "SET_PRIMARY_SONG";
 
 export type EditorAIPlanAction = {
   type: string;
@@ -49,6 +49,8 @@ export type EditorAIPlanAction = {
   endSeconds?: number;
   playbackRate?: number;
   splitAtSeconds?: number;
+  sourceInMs?: number;
+  sourceOutMs?: number;
   referenceId?: string;
   placement?: "BEFORE" | "AFTER";
   x?: number;
@@ -96,6 +98,8 @@ export type EditorAIApplyContext = {
   constraintSet?: ConstraintSetV1;
   constraintContext?: ConstraintContextExpectationV1;
   rejectedOperationTuples?: readonly string[];
+  timelineAssembly?: AssemblyBindings;
+  assemblyUsesTimedCaptions?: boolean;
 };
 
 export type EditorAIApplyResult = {
@@ -183,6 +187,15 @@ function parseActions(value: unknown): EditorAIPlanAction[] {
   return value.map((item, index) => {
     if (!isRecord(item)) fail(`actions[${index}] must be an object.`);
     const type = requireString(item.type, `actions[${index}].type`);
+    if (type === "INSERT_VIDEO_CLIP" || type === "SET_PRIMARY_SONG") {
+      const ranged = type === "INSERT_VIDEO_CLIP" && (Object.hasOwn(item, "sourceInMs") || Object.hasOwn(item, "sourceOutMs"));
+      const retimedSong = type === "SET_PRIMARY_SONG" && Object.hasOwn(item, "playbackRate");
+      requireExactKeys(item, ["type", "targetId", "assetId", "reason", ...(ranged ? ["sourceInMs", "sourceOutMs"] : []), ...(retimedSong ? ["playbackRate"] : [])], `actions[${index}]`);
+      return { type, targetId: requireString(item.targetId, "targetId"), assetId: requireString(item.assetId, "assetId"),
+        reason: requireString(item.reason, "reason"),
+        ...(retimedSong ? { playbackRate: requireFiniteNumber(item.playbackRate, "playbackRate") } : {}),
+        ...(ranged ? { sourceInMs: requireFiniteNumber(item.sourceInMs, "sourceInMs"), sourceOutMs: requireFiniteNumber(item.sourceOutMs, "sourceOutMs") } : {}) };
+    }
     if (type === "SET_CLIP_PLAYBACK_SPEED") {
       requireExactKeys(item, SPEED_ACTION_KEYS, `actions[${index}]`);
       return {
@@ -298,6 +311,11 @@ export function validateExecutableActions(
   plan: EditorAIEditingPlan,
   context: EditorAIApplyContext,
 ): { actions: ValidatedAction[]; unsupported: EditorAIUnsupportedItem[] } {
+  if (context.timelineAssembly) {
+    if (context.constraintSet || context.constraintContext) fail("受保护工程不能自动组装时间线。");
+    applyTimelineAssembly(context.project, plan.actions, context.timelineAssembly, context.ownedAssetIds, !!context.assemblyUsesTimedCaptions);
+    return { actions: plan.actions as ValidatedAction[], unsupported: plan.unsupported };
+  }
   const clips = allClips(context.project);
   const clipById = new Map(clips.map((clip) => [clip.id, clip]));
   const assetById = new Map(context.project.assets.map((asset) => [asset.id, asset]));
@@ -317,6 +335,7 @@ export function validateExecutableActions(
   );
 
   for (const action of plan.actions) {
+    if (action.type === "INSERT_VIDEO_CLIP" || action.type === "SET_PRIMARY_SONG") fail("仅允许执行已审核的本地时间线方案。");
     if (!isExecutableType(action.type)) {
       unsupported.push({
         request: action.reason,
@@ -565,6 +584,12 @@ export function applySetCaptionTextToProject(
 export function applyAIEditingPlan(value: unknown, context: EditorAIApplyContext): EditorAIApplyResult {
   const plan = parseAIEditingPlan(value);
   const validated = validateExecutableActions(plan, context);
+  if (context.timelineAssembly) {
+    const project = applyTimelineAssembly(context.project, validated.actions, context.timelineAssembly, context.ownedAssetIds, !!context.assemblyUsesTimedCaptions);
+    return { summary: plan.summary, project: { ...project, updatedAt: context.nowIso ?? new Date().toISOString() },
+      audioSelection: project.audioSelection, applied: validated.actions.map(({ type, reason }) => ({ type, reason })),
+      unsupported: validated.unsupported, warnings: plan.warnings };
+  }
   const transformActions = validated.actions.filter((action) => action.type === "SET_CLIP_POSITION_SCALE");
   const onlyTransformNoOps = transformActions.length > 0
     && transformActions.length === validated.actions.length
@@ -810,46 +835,30 @@ export function createSafeEditorAIContext(
     assets: project.assets
       .filter((asset) => ownedAssetIds.has(asset.id))
       .map((asset) => ({ id: asset.id, name: asset.name, kind: asset.kind, durationSeconds: asset.durationMs / 1_000 })),
-    clips: visualTimelineClips(project)
-      .filter(clip => ownedAssetIds.has(clip.assetId))
-      .map((clip) => {
-        const track = project.tracks.find(item => item.id === clip.trackId && item.clips.includes(clip));
-        const eligible = track ? eligibleVisualClip(track, clip) : false;
-        return {
-          id: clip.id,
-          trackId: clip.trackId,
-          assetId: clip.assetId,
-          kind: clip.kind,
-          positionScaleEligible: eligible,
-          startSeconds: clip.timelineStartMs / 1_000,
-          endSeconds: clip.timelineEndMs / 1_000,
-          timelineDurationSeconds: (clip.timelineEndMs - clip.timelineStartMs) / 1_000,
-          playbackRate: averageSpeed(clip.speedCurve),
-          ...(eligible ? { x: clip.transform.x, y: clip.transform.y, scale: clip.transform.scale } : {}),
-        };
-      }),
+    clips: project.tracks.flatMap((track) => track.clips
+      .map((clip, index) => ({ clip, index }))
+      .filter(({ clip }) => ownedAssetIds.has(clip.assetId))
+      .sort((left, right) => (
+        left.clip.timelineStartMs - right.clip.timelineStartMs || left.index - right.index
+      ))
+      .map(({ clip }) => clip)
+      .map((clip) => ({
+        id: clip.id,
+        trackId: track.id,
+        assetId: clip.assetId,
+        kind: clip.kind,
+        positionScaleEligible: eligibleVisualClip(track, clip),
+        startSeconds: clip.timelineStartMs / 1_000,
+        endSeconds: clip.timelineEndMs / 1_000,
+        timelineDurationSeconds: (clip.timelineEndMs - clip.timelineStartMs) / 1_000,
+        playbackRate: averageSpeed(clip.speedCurve),
+        ...(eligibleVisualClip(track, clip) ? {
+          x: clip.transform.x,
+          y: clip.transform.y,
+          scale: clip.transform.scale,
+        } : {}),
+      }))),
   });
-}
-
-export function explicitVideoSpeedTarget(requirement: string, project: EditorProject) {
-  const match = /^(?:把|将)?\s*第([一二三四五六七八九十]|\d{1,2})\s*个?\s*视频(?:片段)?\s*(?:设置为|调整为|调为|改为|设为)?\s*(\d+(?:\.\d+)?)\s*倍速[。！!]?$/u.exec(requirement);
-  if (!match) return null;
-  const ordinal = /^\d/.test(match[1]) ? Number(match[1]) : "一二三四五六七八九十".indexOf(match[1]) + 1;
-  const clip = visualTimelineClips(project).filter(item => item.kind === "视频")[ordinal - 1];
-  const rate = Number(match[2]);
-  if (!clip || rate < 0.25 || rate > 4) {
-    throw new AIEditingPlanValidationError("请核对时间线上的视频序号和倍速。支持 0.25 至 4 倍。");
-  }
-  return { clipId: clip.id, rate };
-}
-
-export function verifyExplicitVideoSpeedPlan(plan: EditorAIEditingPlan, target: NonNullable<ReturnType<typeof explicitVideoSpeedTarget>>) {
-  const [action] = plan.actions;
-  if (plan.actions.length === 0) return;
-  if (plan.actions.length !== 1 || action.type !== "SET_CLIP_PLAYBACK_SPEED"
-    || action.targetId !== target.clipId || action.playbackRate !== target.rate) {
-    throw new AIEditingPlanValidationError("返回的建议与指定视频或倍速不一致，时间线未修改。");
-  }
 }
 
 /** Minimal caption-only context for future natural-language caption targeting. */

@@ -1134,7 +1134,7 @@ html {
   font-size: 10px;
 }
 
-.vertical-safe-area {
+.editor-safe-area {
   border: 1px dashed rgba(255, 255, 255, 0.4);
   inset: 6% 8% 10%;
   pointer-events: none;
@@ -1159,7 +1159,7 @@ html {
   bottom: 16%;
 }
 
-.vertical-safe-area span {
+.editor-safe-area span {
   background: rgba(2, 9, 12, 0.6);
   color: rgba(255, 255, 255, 0.65);
   font-size: 7px;
@@ -3392,7 +3392,7 @@ button {
   border-radius: 9px;
   display: grid;
   gap: 5px;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   margin-top: 8px;
   padding: 4px;
 }
@@ -5989,11 +5989,11 @@ html {
 .editor-studio .workspace { grid-template-columns: minmax(0, 1fr); }
 .editor-studio .editor-workflow-tail { display: grid; gap: 16px; min-width: 0; }
 .editor-studio .workflow-step-card { min-width: 0; padding: 24px; }
-.editor-studio .editor-output-settings { align-items: start; display: grid; gap: 14px; grid-template-areas: "ratio duration" "advanced advanced"; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); }
+.editor-studio .editor-output-settings { align-items: start; display: grid; gap: 14px; grid-template-areas: "ratio" "duration" "advanced"; grid-template-columns: minmax(0, 1fr); }
 .editor-studio .output-ratio-field { grid-area: ratio; }
 .editor-studio .duration-match-field { grid-area: duration; }
 .editor-studio .output-advanced { grid-area: advanced; }
-.editor-studio .output-advanced[open] { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.editor-studio .output-advanced[open] { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 .editor-studio .output-advanced[open] > summary { grid-column: 1 / -1; }
 .editor-studio .output-advanced[open] > .field { margin: 0; }
 .editor-studio .audio-interval-step .audio-selection-field { align-items: start; display: grid; gap: 12px; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); margin: 0; }

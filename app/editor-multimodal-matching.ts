@@ -66,6 +66,7 @@ export type MatchingAssetCandidate = Readonly<{
   assetId: string;
   sourceDurationMs: number;
   semanticSegments: readonly VideoSemanticSegment[];
+  visualBoundaryEvidence?: VisualBoundaryEvidence;
 }>;
 
 export type MatchingContext = Readonly<{
@@ -133,6 +134,7 @@ export type CandidateMatchScore = Readonly<{
   supportingSegmentIds: readonly string[];
   supportingSourceRanges: readonly SupportingSourceRange[];
   evidenceFrameMs: readonly number[];
+  visualBoundaryEvidence?: VisualBoundaryEvidence;
   sourceRangePlacementLimitation: boolean;
   semanticEvidence: CandidateSemanticEvidence;
   timingEvidence: CandidateTimingEvidence;
@@ -265,13 +267,15 @@ export function parseMatchingInterval(value: unknown): MatchingInterval {
 
 export function parseMatchingAssetCandidate(value: unknown): MatchingAssetCandidate {
   if (!plainRecord(value)) fail("MatchingAssetCandidate must be a plain object.");
-  exactKeys(value, ["assetId", "sourceDurationMs", "semanticSegments"], [], "MatchingAssetCandidate");
+  exactKeys(value, ["assetId", "sourceDurationMs", "semanticSegments"], ["visualBoundaryEvidence"], "MatchingAssetCandidate");
   const assetId = safeIdentity(value.assetId, "asset.assetId");
   const sourceDurationMs = safeTime(value.sourceDurationMs, "asset.sourceDurationMs", 1);
   if (sourceDurationMs > MULTIMODAL_MATCHING_LIMITS.maxAssetDurationMs) {
     fail("asset.sourceDurationMs exceeds the supported bound.");
   }
-  if (!Array.isArray(value.semanticSegments) || value.semanticSegments.length === 0 || value.semanticSegments.length > 128) {
+  const visualBoundaryEvidence = value.visualBoundaryEvidence === undefined ? undefined
+    : parseVisualBoundaryEvidence(value.visualBoundaryEvidence, { assetId, durationMs: sourceDurationMs });
+  if (!Array.isArray(value.semanticSegments) || (!visualBoundaryEvidence && value.semanticSegments.length === 0) || value.semanticSegments.length > 128) {
     fail("asset.semanticSegments must be a non-empty bounded array.");
   }
   let semanticSegments: VideoSemanticSegment[];
@@ -290,6 +294,7 @@ export function parseMatchingAssetCandidate(value: unknown): MatchingAssetCandid
     assetId,
     sourceDurationMs,
     semanticSegments: Object.freeze(semanticSegments),
+    ...(visualBoundaryEvidence ? { visualBoundaryEvidence } : {}),
   });
 }
 
@@ -477,6 +482,7 @@ function scoreAsset(
     supportingSegmentIds: Object.freeze(matchingSegments.map(({ segment }) => segment.id)),
     supportingSourceRanges: Object.freeze(supportingSourceRanges),
     evidenceFrameMs: Object.freeze(evidenceFrameMs),
+    ...(asset.visualBoundaryEvidence ? { visualBoundaryEvidence: asset.visualBoundaryEvidence } : {}),
     sourceRangePlacementLimitation,
     semanticEvidence: Object.freeze({
       intervalConcepts: Object.freeze([...wanted]),
@@ -569,3 +575,4 @@ export function buildMultimodalCandidateTable(value: unknown): readonly RankedCa
   }
   return Object.freeze(results);
 }
+import { parseVisualBoundaryEvidence, type VisualBoundaryEvidence } from "./editor-visual-boundary-evidence.ts";

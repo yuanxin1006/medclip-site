@@ -2,7 +2,7 @@
 
 import "./ai-services.css";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import AIProviderCard from "../../components/ai/AIProviderCard";
 import AIServiceCostNotice from "../../components/ai/AIServiceCostNotice";
 import { useAuth } from "../../components/auth/AuthProvider";
@@ -21,54 +21,32 @@ import { safeAIProviderErrorMessage } from "../../lib/ai/ui";
 
 export default function AIServicesPage() {
   const { user, loading: authLoading } = useAuth();
-  if (authLoading) return <main className="platform-page ai-services-page">
-    <section aria-live="polite" className="ai-services-gate">正在恢复登录状态…</section>
-  </main>;
-  if (!user) {
-    return <main className="platform-page ai-services-page"><AnonymousLandingGate /></main>;
-  }
-
-  return <AccountAIServices key={user.id} userId={user.id} />;
-}
-
-function AccountAIServices({ userId }: { userId: string }) {
-  const active = useRef(false);
-  const lifetime = useRef<AbortController | null>(null);
-  const listVersion = useRef(0);
   const [connections, setConnections] = useState<AIProviderConnection[]>([]);
   const [listLoading, setListLoading] = useState(false);
   const [pageError, setPageError] = useState<string | null>(null);
 
   const loadConnections = useCallback(async (showLoading = true) => {
-    if (!active.current) return false;
-    const version = ++listVersion.current;
-    const current = () => active.current && version === listVersion.current;
+    if (!user) return false;
     if (showLoading) setListLoading(true);
     setPageError(null);
     try {
-      const next = await listAIProviderConnections(lifetime.current?.signal);
-      if (!current()) return false;
-      setConnections(next.filter((connection) => connection.user_id === userId));
+      setConnections(await listAIProviderConnections());
       return true;
     } catch (error) {
-      if (current()) setPageError(safeAIProviderErrorMessage(error));
+      setPageError(safeAIProviderErrorMessage(error));
       return false;
     } finally {
-      if (current()) setListLoading(false);
+      if (showLoading) setListLoading(false);
     }
-  }, [userId]);
+  }, [user]);
 
   useEffect(() => {
-    active.current = true;
-    const controller = new AbortController();
-    lifetime.current = controller;
-    void loadConnections();
-    return () => {
-      active.current = false;
-      controller.abort();
-      listVersion.current += 1;
-    };
-  }, [loadConnections]);
+    if (user) void loadConnections();
+    else {
+      setConnections([]);
+      setPageError(null);
+    }
+  }, [loadConnections, user]);
 
   const byProvider = useMemo(
     () => new Map(connections.map((connection) => [connection.provider, connection])),
@@ -76,7 +54,6 @@ function AccountAIServices({ userId }: { userId: string }) {
   );
 
   const replaceConnection = (connection: AIProviderConnection) => {
-    if (!active.current || connection.user_id !== userId) return;
     setConnections((current) => [
       ...current.filter((item) => item.provider !== connection.provider),
       connection,
@@ -84,12 +61,23 @@ function AccountAIServices({ userId }: { userId: string }) {
   };
 
   const refreshAfterMutation = async () => {
-    if (!active.current) return;
     const refreshed = await loadConnections(false);
-    if (active.current && !refreshed) {
+    if (!refreshed) {
       setPageError("操作已经完成，但最新连接状态暂时无法刷新。请稍后重试。");
     }
   };
+
+  if (authLoading) {
+    return <main className="platform-page ai-services-page">
+      <section aria-live="polite" className="ai-services-gate">正在恢复登录状态…</section>
+    </main>;
+  }
+
+  if (!user) {
+    return <main className="platform-page ai-services-page">
+      <AnonymousLandingGate />
+    </main>;
+  }
 
   return <main className="platform-page ai-services-page">
     <section className="platform-page-heading">
@@ -118,29 +106,24 @@ function AccountAIServices({ userId }: { userId: string }) {
         const connection = byProvider.get(provider.id) ?? null;
         return <AIProviderCard
           connection={connection}
-          key={`${userId}:${provider.id}`}
+          key={provider.id}
           onDelete={async () => {
-            if (!active.current) return;
-            listVersion.current += 1;
-            await deleteAIProviderCredential(provider.id, lifetime.current?.signal);
-            if (!active.current) return;
+            await deleteAIProviderCredential(provider.id);
             setConnections((current) => current.filter((item) => item.provider !== provider.id));
           }}
           onPersist={async (apiKey, providerResourceId) => {
-            if (!active.current) throw new Error("Account changed");
-            listVersion.current += 1;
             const saved = connection
-              ? await updateAIProviderCredential(provider.id, apiKey, { providerResourceId, signal: lifetime.current?.signal })
-              : await saveAIProviderCredential(provider.id, apiKey, { providerResourceId, signal: lifetime.current?.signal });
+              ? await updateAIProviderCredential(provider.id, apiKey, { providerResourceId })
+              : await saveAIProviderCredential(provider.id, apiKey, { providerResourceId });
             replaceConnection(saved);
             return saved;
           }}
           onRefresh={refreshAfterMutation}
-          onTestSaved={() => testSavedCredential(provider.id, lifetime.current?.signal)}
+          onTestSaved={() => testSavedCredential(provider.id)}
           onTestTransient={(apiKey, providerResourceId) => testTransientCredential(
             provider.id as AIProviderId,
             apiKey,
-            { providerResourceId, signal: lifetime.current?.signal },
+            { providerResourceId },
           )}
           provider={provider}
         />;
