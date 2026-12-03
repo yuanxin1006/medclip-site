@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { describeProductionVideo } from "../editor-production-vision";
+import { readVideoSourceRange } from "../editor-video-source-range";
 import { LOCAL_VIDEO_SEARCH, locateVideoContent, videoSearchLabels } from "../editor-local-video-search";
 import { orderedVisualSubjects, rankAcrossVideos, type IndexedVideo } from "../editor-multi-video-match";
 import type { MatchedVideoHit } from "../editor-semantic-reorder";
@@ -111,10 +112,12 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
         try {
           if (!Number.isSafeInteger(video.durationMs) || video.durationMs <= 0) throw new Error("无法读取视频时长或解码格式，本批未分析此素材。");
           if (video.durationMs > LOCAL_VIDEO_SEARCH.maxDurationMs) throw new Error("超过 15 秒：全部源区间未覆盖，请先准备较短的素材。");
+          const sourceRange = await readVideoSourceRange(video.file,video.durationMs);
+          const durationMs = sourceRange.endMs;
           const stored = cache.current.get(video.id);
           const previous = stored?.file === video.file ? stored : undefined;
-          if (previous && previous.labels === labels) {
-            indexed.push(previous.value);
+          if (previous && previous.labels === labels && previous.value.video.durationMs === durationMs) {
+            indexed.push({...previous.value,video:{...previous.value.video,sourceStartMs:sourceRange.startMs}});
             reused++;
           } else {
             const digest = previous?.value.video.digest ?? await digestSourceFile(video.file, signal);
@@ -127,13 +130,13 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
                   requestId: saved.record.requestId, observations: saved.record.observations.map((item, i) => ({ ...item, previewImage: saved.images[i] })) };
               } catch { signal.throwIfAborted(); }
             }
-            const result = await locateVideoContent({ source: { assetId: video.id, name: video.name, kind: "video", sourceUrl: video.url, assetDurationMs: video.durationMs },
+            const result = await locateVideoContent({ source: { assetId: video.id, name: video.name, kind: "video", sourceUrl: video.url, assetDurationMs: durationMs },
               sourceAssetDigest: digest, requirement: analysisText, matchingSubjects: subjects, ownerUserId, observation, signal, classify, cachedFrames: previous?.value.result, actionSearch: !!targets, classifierSource: "LOCAL_CLIP",
-              describeFrames: (_request, frameSignal) => describeProductionVideo({assetId:video.id,name:video.name,kind:"video",sourceUrl:video.url,assetDurationMs:video.durationMs},digest,subjects,ownerUserId,frameSignal) });
+              describeFrames: (_request, frameSignal) => describeProductionVideo({assetId:video.id,name:video.name,kind:"video",sourceUrl:video.url,assetDurationMs:durationMs},digest,subjects,ownerUserId,frameSignal) });
             observation = result.observation;
             signal.throwIfAborted();
             if (!result.frames.some((frame) => frame.predictions.length) && !observation) throw new Error("视觉分析未取得结果：画面分类服务不可用，未将此视频标记为已分析。");
-            const value = { video: { assetId: video.id, name: video.name, sourceUrl: video.url, durationMs: video.durationMs, digest }, result, observation };
+            const value = { video: { assetId: video.id, name: video.name, sourceUrl: video.url, durationMs, sourceStartMs:sourceRange.startMs, digest }, result, observation };
             indexed.push(value);
             if (!result.clipError) cache.current.set(video.id, { file: video.file, value, labels });
           }

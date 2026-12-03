@@ -26,7 +26,7 @@ export function validReviewedSourceRange(row: LyricClipSelection) {
   return row.rangeReviewed && !!row.target.actionConcept && row.hit.subject === row.target.actionConcept
     && (row.hit.source === "LOCAL_CLIP" || row.hit.source === "LIVE_UPSTREAM")
     && [row.sourceInMs, row.sourceOutMs, row.windowInMs, row.windowOutMs, row.hit.sourceTimeMs].every(Number.isSafeInteger)
-    && row.windowInMs >= 0 && row.windowOutMs <= row.video.durationMs && row.sourceInMs >= row.windowInMs && row.sourceOutMs <= row.windowOutMs
+    && row.windowInMs >= (row.video.sourceStartMs ?? 0) && row.windowOutMs <= row.video.durationMs && row.sourceInMs >= row.windowInMs && row.sourceOutMs <= row.windowOutMs
     && row.sourceOutMs - row.sourceInMs >= 100 && row.sourceInMs <= row.hit.sourceTimeMs && row.hit.sourceTimeMs < row.sourceOutMs;
 }
 
@@ -37,7 +37,8 @@ export function buildLyricsCoverage(request: LyricsCoverageRequest, durationMs: 
   const preferred = new Set(request.selections.map(({ video }) => video.assetId));
   const excludedFillDigests = new Set(request.library.filter(({ assetId }) => request.excludedFillAssetIds?.includes(assetId)).map(({ digest }) => digest));
   const library = [...new Map(request.library.filter((video) => /^[0-9a-f]{64}$/.test(video.digest)
-    && Number.isSafeInteger(video.durationMs) && video.durationMs > 0 && video.durationMs <= 15000)
+    && Number.isSafeInteger(video.durationMs) && video.durationMs > 0 && video.durationMs <= 15000
+    && Number.isSafeInteger(video.sourceStartMs ?? 0) && (video.sourceStartMs ?? 0) >= 0 && (video.sourceStartMs ?? 0) < video.durationMs)
     .map((video) => [video.digest, request.library.find((item) => item.digest === video.digest && preferred.has(item.assetId)) ?? video])).values()];
   const reserved: CoverageClip[] = [];
   const usedCues = new Set<string>();
@@ -71,7 +72,7 @@ export function buildLyricsCoverage(request: LyricsCoverageRequest, durationMs: 
           if (excludedFillDigests.has(video.digest)) return [];
           const taken = clips.filter((clip) => clip.video.digest === video.digest).sort((a, b) => a.sourceInMs - b.sourceInMs);
           const ranges = lyricCoverage(taken.map((clip, i) => ({ startMs: clip.sourceInMs, endMs: clip.sourceOutMs, id: String(i) })), video.durationMs);
-          return ranges.filter((range) => range.endMs - range.startMs >= MIN_FILL_MS).map((range) => ({
+          return ranges.map(range => ({...range,startMs:Math.max(range.startMs,video.sourceStartMs ?? 0)})).filter((range) => range.endMs - range.startMs >= MIN_FILL_MS).map((range) => ({
             video, index, range, unused: taken.length === 0,
             continues: prior?.video.digest === video.digest && prior.sourceOutMs === range.startMs,
             reserved: reserved.some((clip) => clip.video.digest === video.digest),
@@ -107,7 +108,7 @@ export function buildLyricsCoverage(request: LyricsCoverageRequest, durationMs: 
   const remainingUnusedMs = library.filter(({ digest }) => !excludedFillDigests.has(digest)).reduce((total, video) =>
     total + lyricCoverage(clips.filter((clip) => clip.video.digest === video.digest && !clip.reused).map((clip, i) =>
       ({ id: String(i), startMs: clip.sourceInMs, endMs: clip.sourceOutMs })), video.durationMs)
-      .reduce((sum, range) => sum + range.endMs - range.startMs, 0), 0);
+      .reduce((sum, range) => sum + Math.max(0, range.endMs - Math.max(range.startMs,video.sourceStartMs ?? 0)), 0), 0);
   return { clips, remainingUnusedMs, gaps: lyricCoverage(clips.map((clip, i) => ({ ...clip, id: String(i) })), durationMs), durationMs,
     unmatched: request.targets.filter((row) => !request.selections.some((item) => item.target.id === row.id)) };
 }

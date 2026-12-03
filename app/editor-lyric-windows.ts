@@ -33,7 +33,7 @@ export function rankLyricWindows(target: LyricActionTarget, indexed: readonly In
       if (cuts.some((row) => row.range.startMs <= at && at < row.range.endMs)) continue;
       const left = Math.max(-1, ...cuts.filter((row) => row.range.endMs <= at).map((row) => row.range.endMs));
       const right = Math.min(video.durationMs + 1, ...cuts.filter((row) => row.range.startMs > at).map((row) => row.range.startMs));
-      const windowInMs = left >= 0 ? left : Math.max(0, at - 1500);
+      const windowInMs = Math.max(video.sourceStartMs ?? 0, left >= 0 ? left : Math.max(0, at - 1500));
       const windowOutMs = right <= video.durationMs ? right : Math.min(video.durationMs, at + 1500);
       if (windowOutMs - windowInMs < 100 || perAsset.some((item) =>
         item.windowInMs <= at && at < item.windowOutMs)) continue;

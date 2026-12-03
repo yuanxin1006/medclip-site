@@ -10,7 +10,7 @@ import { fitsLyricWindow, lyricCoverage, type LyricClipSelection } from "./edito
 import type { SearchHit } from "./editor-local-video-search.ts";
 
 export type MatchedVideo = Readonly<{
-  assetId: string; name: string; sourceUrl: string; digest: string; durationMs: number;
+  assetId: string; name: string; sourceUrl: string; digest: string; durationMs: number; sourceStartMs?: number;
 }>;
 export type MatchedVideoHit = Readonly<{ video: MatchedVideo; hit: SearchHit }>;
 
