@@ -111,6 +111,8 @@ const SAFE_TASK_MESSAGES: Readonly<Record<string, string>> = {
   PROVIDER_CONFIGURATION_REQUIRED: "Provider 配置不完整。",
   API_KEY_INVALID: "保存的 API Key 无效或没有访问权限。",
   RATE_LIMITED: "服务商请求频率受限，请稍后再试。",
+  VISION_DAILY_LIMIT_REACHED: "今日视觉分析已达应用限额，请复用已完成结果或稍后再试。",
+  VISION_REQUEST_ALREADY_USED: "此视觉请求已保留或派发，请勿重复提交。",
   REGION_UNAVAILABLE: "当前网络或地区暂时无法连接服务商。",
   NETWORK_ERROR: "无法连接 AI 任务服务，请稍后重试。",
   PROVIDER_UNAVAILABLE: "服务商暂时不可用。",

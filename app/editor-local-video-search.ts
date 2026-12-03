@@ -80,7 +80,7 @@ export function observationOverlap(subject: string, description: string): number
   const tokens = words(subject);
   if (!tokens.size) return 0;
   const affirmative = description.split(/[，。；！？,.;!?]/).filter((clause) =>
-    !/(没有|未见|看不清|无法确认|不能确认|未进行|\b(?:not|without)\b)/i.test(clause)).join(" ");
+    !/(没有|未(?:见|进行|展示|出现|呈现|观察|显示|能|做)|看不清|无法|不能|不确定|\b(?:not|without|absent)\b)/i.test(clause)).join(" ");
   const observation = lyricActionObservation(subject, affirmative);
   if (observation !== undefined) return observation ? 0.8 : 0;
   const concepts = spans.filter(([pattern]) => pattern.test(subject));
