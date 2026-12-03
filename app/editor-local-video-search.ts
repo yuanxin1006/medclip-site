@@ -165,7 +165,7 @@ export type LocalVideoSearchResult = Readonly<{
   reviewWindow: { startMs: number; endMs: number } | null;
   singleReviewRange: { startMs: number; endMs: number } | null;
   frames: readonly (SearchFrame & { predictions: readonly Prediction[] })[];
-  clipError: boolean; elapsedMs: number;
+  clipError: boolean; elapsedMs: number; observation?: FrameVisionEvidence;
 }>;
 
 type RankingInput = {
@@ -273,6 +273,7 @@ export async function locateVideoContent(input: {
   matchingSubjects?: readonly string[];
   cachedFrames?: LocalVideoSearchResult;
   actionSearch?: boolean;
+  describeFrames?: (request: LocalVideoSearchRequest, signal: AbortSignal) => Promise<FrameVisionEvidence>;
 }): Promise<LocalVideoSearchResult> {
   const start = performance.now();
   const { source, sourceAssetDigest, requirement } = input;
@@ -315,12 +316,19 @@ export async function locateVideoContent(input: {
   const request = { version: LOCAL_VIDEO_SEARCH.version, assetId: source.assetId, sourceAssetDigest, durationMs, requirement: requirement.trim(), frames: selected };
   let requestBytes = await validateLocalVideoSearch(request);
   const frames: LocalVideoSearchResult["frames"][number][] = [];
+  if (input.describeFrames) {
+    const observation = await input.describeFrames(request, signal);
+    if (observation.source !== "LIVE_UPSTREAM" || !input.ownerUserId || observation.ownerUserId !== input.ownerUserId
+      || observation.assetId !== source.assetId || observation.sourceAssetDigest !== sourceAssetDigest || !observation.observations.length)
+      throw new Error("视觉结果的用户或视频绑定不匹配。");
+    input = {...input, observation};
+  }
   let clipError = false;
   const clipSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
   const classifyFrame = async (frame: SearchFrame) => {
     signal.throwIfAborted();
     let predictions: readonly Prediction[] = [];
-    if (!clipError) {
+    if (!input.describeFrames && !clipError) {
       try {
         predictions = (await input.classify(frame.image, labels, clipSignal))
           .filter((item) => labels.includes(item.label) && Number.isFinite(item.score) && item.score >= 0 && item.score <= 1);
@@ -333,7 +341,7 @@ export async function locateVideoContent(input: {
     frames.push({ ...frame, predictions });
   }
   for (const frame of selected) await classifyFrame(frame);
-  if (input.actionSearch && !clipError && selected.length < LOCAL_VIDEO_SEARCH.maxFrames) {
+  if (input.actionSearch && !input.describeFrames && !clipError && selected.length < LOCAL_VIDEO_SEARCH.maxFrames) {
     const originalFrameCount = selected.length;
     const candidates = matchingSubjects.flatMap((subject) => rankVideoSubject(subject,
       { ...input, request, boundaryEvidence, frames, compareAssets: true }).slice(0, 1));
@@ -363,7 +371,7 @@ export async function locateVideoContent(input: {
     frames.sort((a, b) => a.sourceTimeMs - b.sourceTimeMs);
     if (selected.length !== originalFrameCount) requestBytes = await validateLocalVideoSearch(request);
   }
-  return { request, requestBytes, boundaryEvidence, frames, clipError, elapsedMs: Math.round(performance.now() - start),
+  return { request, requestBytes, boundaryEvidence, frames, clipError, observation: input.observation ?? undefined, elapsedMs: Math.round(performance.now() - start),
     ...rankVideoSearch({ ...input, request, boundaryEvidence, frames,
       selectedHits: matchingSubjects.map((subject) => rankVideoSubject(subject, { ...input, request, boundaryEvidence, frames })[0] ?? null) }) };
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { describeProductionVideo } from "../editor-production-vision";
 import { LOCAL_VIDEO_SEARCH, locateVideoContent, videoSearchLabels } from "../editor-local-video-search";
 import { orderedVisualSubjects, rankAcrossVideos, type IndexedVideo } from "../editor-multi-video-match";
 import type { MatchedVideoHit } from "../editor-semantic-reorder";
@@ -39,6 +40,7 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
   const [choices, setChoices] = useState<Record<number, string>>({});
   const [editedOrder, setEditedOrder] = useState<number[]>([]);
   const [busy, setBusy] = useState(false);
+  const [visionConsent, setVisionConsent] = useState(false);
   const [message, setMessage] = useState("");
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
@@ -69,6 +71,7 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
 
   async function search() {
     if (active.current) return;
+    if (!visionConsent || !ownerUserId) { setMessage("请登录并同意将取样画面发送给豆包。"); return; }
     setResult(null);
     setMessage("");
     setProgress(0);
@@ -98,7 +101,7 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
       const analysisText = (targets ? subjects[0] ?? "歌词动作" : mode === "request" ? requirement : subjects[0]).slice(0, LOCAL_VIDEO_SEARCH.maxRequirementChars);
       if (!videos.length || videos.length > 10) throw new Error("每批支持 1–10 个视频。");
       const started = performance.now();
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(360_000)]);
       const indexed: IndexedVideo[] = [];
       const failures: string[] = [];
       const labels = JSON.stringify([Boolean(targets), videoSearchLabels(subjects)]);
@@ -125,7 +128,9 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
               } catch { signal.throwIfAborted(); }
             }
             const result = await locateVideoContent({ source: { assetId: video.id, name: video.name, kind: "video", sourceUrl: video.url, assetDurationMs: video.durationMs },
-              sourceAssetDigest: digest, requirement: analysisText, matchingSubjects: subjects, ownerUserId, observation, signal, classify, cachedFrames: previous?.value.result, actionSearch: !!targets, classifierSource: "LOCAL_CLIP" });
+              sourceAssetDigest: digest, requirement: analysisText, matchingSubjects: subjects, ownerUserId, observation, signal, classify, cachedFrames: previous?.value.result, actionSearch: !!targets, classifierSource: "LOCAL_CLIP",
+              describeFrames: (_request, frameSignal) => describeProductionVideo({assetId:video.id,name:video.name,kind:"video",sourceUrl:video.url,assetDurationMs:video.durationMs},digest,subjects,ownerUserId,frameSignal) });
+            observation = result.observation;
             signal.throwIfAborted();
             if (!result.frames.some((frame) => frame.predictions.length) && !observation) throw new Error("视觉分析未取得结果：画面分类服务不可用，未将此视频标记为已分析。");
             const value = { video: { assetId: video.id, name: video.name, sourceUrl: video.url, durationMs: video.durationMs, digest }, result, observation };
@@ -166,7 +171,8 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
     {mode === "actions" && <p>使用当前 {captions.length} 条字幕。逐句时间以已核对的时间码为准。</p>}
     {mode === "lyrics" && <p>{lyrics.trim() ? "已填写普通歌词，按顺序推荐画面。演唱时间尚未核对。" : <button type="button" className="flow-link" onClick={onEditLyrics}>填写普通歌词</button>}</p>}
     {mode === "srt" && <p>读取当前 SRT 原时间码。歌曲时长：{songDurationMs === undefined ? "尚未绑定一首独立歌曲" : songDurationMs + " ms"}。</p>}
-    <button type="button" className="flow-primary" disabled={busy || !videos.length || videos.length > 10 || (mode === "request" && !requirement.trim())
+    <label><input type="checkbox" checked={visionConsent} disabled={busy} onChange={event=>setVisionConsent(event.target.checked)} /> 同意将每个视频的两张取样画面与歌词目标发送给豆包进行视觉分析，可能消耗已连接服务的余额；不会自动重试。</label>
+    <button type="button" className="flow-primary" disabled={busy || !visionConsent || !ownerUserId || !videos.length || videos.length > 10 || (mode === "request" && !requirement.trim())
       || (mode === "lyrics" && !lyrics.trim()) || ((mode === "actions" || mode === "srt") && !captions.length)} onClick={() => void search()}>
       {busy ? "正在分析视频…" : "分析画面并匹配歌词"}
     </button>

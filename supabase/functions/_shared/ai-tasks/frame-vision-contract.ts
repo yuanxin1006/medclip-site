@@ -18,6 +18,7 @@ export type FrameVisionRequest = {
   provider: "doubao";
   input: {
     frames: readonly VisionFrame[];
+    targets?: readonly string[];
     sourceAssetDigest?: string;
     consent: { policy: typeof FRAME_VISION_CONSENT; accepted: true; requestId: string; frameIds: readonly string[] };
   };
