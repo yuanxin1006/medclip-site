@@ -211,3 +211,18 @@ test("a 256 ms tail can be distributed without adding clips or disturbing the lo
   assert.equal(onlyLocked.tailAdjustment?.available,false);
   assert.deepEqual(onlyLocked.gaps,[{startMs:1000,endMs:1256}]);
 });
+
+test('existing ASR timing survives semantic coverage review and canonical execution without being relabelled',()=>{
+ const input=fixture('timed');const cue={...input.project.captions.find(c=>c.id==='match')!,provenance:'ASR' as const,needsReview:true};
+ input.project.captions=[cue];
+ const target=segmentLyricActions({captions:[cue],songDigest:digest,useExistingTiming:true})[0];
+ input.request={...input.request,targets:[target],selections:[{...input.request.selections[0],target}]};
+ const plan=planLyricsCoverageTimeline(input);assert.equal(plan.status,'READY');if(plan.status!=='READY')return;
+ let review=createHumanReviewState(plan.proposal);
+ for(const entry of plan.proposal.proposalEntries)review=reviewProposalEntry(plan.proposal,review,{proposalEntryId:entry.proposalEntryId,decision:'ACCEPT'});
+ const result=executeReviewedProposal({proposal:plan.proposal,review,currentProject:input.project,currentAssemblyAssetIds:[...input.request.library.map(v=>v.assetId),'song'],executionUpdatedAt:'2026-12-03T00:00:00.000Z'});
+ assert.equal(result.status,'EXECUTED',result.execution?.failureCode);
+ assert.deepEqual(result.history.undoProject,input.project);assert.deepEqual(result.history.redoProject?.captions,[cue]);
+ assert.equal(result.history.redoProject?.tracks[0].clips.at(-1)?.timelineEndMs,60000);
+ const invalid={...input.request.selections[0],sourceOutMs:999999};assert.throws(()=>planLyricsSpeeds({...input.request,selections:[invalid]},60000),/源范围/);
+});

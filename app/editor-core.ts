@@ -42,6 +42,12 @@ export type TimelineCaption = {
   lyricTimingSource?: "USER_REVIEWED_WHISPER" | "USER_REVIEWED_WINDOW" | "USER_SET" | "IMPORTED";
 };
 
+export function usableSubtitleTiming(cue: TimelineCaption, songDigest?: string) {
+  return !cue.videoClipId && Number.isSafeInteger(cue.startMs) && Number.isSafeInteger(cue.endMs)
+    && cue.startMs >= 0 && cue.endMs > cue.startMs
+    && (!cue.lyricSongDigest || cue.lyricSongDigest === songDigest);
+}
+
 export function hasReviewedLyricTiming(cue: TimelineCaption, songDigest?: string) {
   return !cue.needsReview && !cue.videoClipId && (cue.provenance === "IMPORTED_SRT"
     || (cue.provenance === "REVIEWED_LYRIC" && !!songDigest && /^[0-9a-f]{64}$/.test(songDigest) && cue.lyricSongDigest === songDigest))

@@ -36,7 +36,7 @@ export function LyricActionResults({ targets, indexed, ownerUserId, song, busy, 
   const knownCues = [...new Map(targets.flatMap(({ cue }) => cue ? [[cue.id, cue] as const] : [])).values()];
   const hasTrustedTiming = !!song && knownCues.length > 0;
   const timingAlreadyReviewed = knownCues.length > 0 && knownCues.every((cue) => cue.provenance === "REVIEWED_LYRIC");
-  const mode = hasTrustedTiming && !orderOnly && (timingVerified || timingAlreadyReviewed) ? "timed" : "order";
+  const mode = hasTrustedTiming && !orderOnly ? "timed" : "order";
   const selected = rows.flatMap(({ target, candidates }) => {
     const choice = selections[target.id];
     const candidate = candidates.find((item) => item.id === choice?.windowId);
@@ -65,12 +65,14 @@ export function LyricActionResults({ targets, indexed, ownerUserId, song, busy, 
       {" · 证据不足 "}{rows.filter((row) => !row.candidates.length).length}{" · 有歌词时间码的歌词段 "}{knownCues.length}</p>
     {song && <SongRangeSummary song={song} />}
     {hasTrustedTiming && timingAlreadyReviewed ? <p>已使用「声音与字幕」确认的歌词时间。</p> : hasTrustedTiming ? <label><input type="checkbox" checked={timingVerified && !stale} disabled={stale || busy}
-      onChange={(event) => { setTimingVerified(event.target.checked); onInvalidate(); }} /> 我已试听并核对本次 SRT 对应实际演唱区间</label>
+      onChange={(event) => { setTimingVerified(event.target.checked); onInvalidate(); }} /> 我已试听并核对本次字幕对应实际演唱区间</label>
       : <p>可展开上方的普通歌词校准。</p>}
+    {hasTrustedTiming && !timingAlreadyReviewed && <p>规划使用已有字幕时间码；其原始来源和待核对状态保持不变。</p>}
     {hasTrustedTiming && <label><input type="checkbox" checked={orderOnly} onChange={(event) => { setOrderOnly(event.target.checked); onInvalidate(); }} /> 只按歌词顺序规划</label>}
     {mode === "order" && <p>当前按照歌词顺序规划画面，尚未验证每个动作与实际演唱秒数同步。</p>}
     {!song && <p>请在「声音与字幕」确认独立歌曲选区。</p>}
-    {song && <details className="advanced-settings" ref={fillSettings}><summary>调整补足方式</summary><label><input type="checkbox" checked={fill !== "off"} disabled={stale || busy}
+    {!library.length && !busy && <p role="status">视觉分析尚未成功，暂无可用于规划的视频。请查看上方分析错误。</p>}
+    {song && library.length > 0 && <details className="advanced-settings" ref={fillSettings}><summary>调整补足方式</summary><label><input type="checkbox" checked={fill !== "off"} disabled={stale || busy}
       onChange={(event) => { setFill(event.target.checked ? "continue" : "off"); onInvalidate(); }} /> 自动补足未匹配时段</label>
       {fill !== "off" && <><label>普通镜头补足方式 <select value={fill} onChange={(event) => { setFill(event.target.value === "unused" ? "unused" : "continue"); onInvalidate(); }}>
         <option value="continue">优先延续当前镜头，再按素材顺序</option><option value="unused">优先使用尚未采用的素材</option>
@@ -103,7 +105,7 @@ export function LyricActionResults({ targets, indexed, ownerUserId, song, busy, 
             return <li key={option}>{option === "video" ? "视频" : option === "song" ? "歌曲" : "联合"} ·
               画面 {plan.originalVideoMs} ms · 歌曲 {plan.originalSongMs} ms → {plan.durationMs} ms ·
               歌曲 1× → {plan.songRate.toFixed(4)}× · 缺口 {gap} ms{plan.speedBlocker && " · " + plan.speedBlocker}</li>;
-          } catch { return <li key={option}>请先修正候选的合法源范围。</li>; }
+          } catch (error) { return <li key={option}>{error instanceof Error ? error.message : "倍速规划失败，请检查输入。"}</li>; }
         })}</ul>
       </>}
     </fieldset>

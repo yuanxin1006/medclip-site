@@ -1,5 +1,5 @@
 import { editorTopicsForTextV1 } from "./editor-caption-concepts.ts";
-import { hasReviewedLyricTiming, type TimelineCaption } from "./editor-core.ts";
+import { hasReviewedLyricTiming, usableSubtitleTiming, type TimelineCaption } from "./editor-core.ts";
 
 const actions = [
   ["问诊", /问诊|主诉|病史|医患交流|询问病情/g, "a clinician and a patient seated facing each other and conversing", /问诊|医患交流|询问病情/],
@@ -68,7 +68,7 @@ export function looksLikeLyricActions(text: string) {
   return !/(?:再展示|然后展示|后展示|把.{1,80}放在)/u.test(text) && extractConcepts(text).length >= 2;
 }
 
-export function segmentLyricActions(input: { text?: string; captions?: readonly TimelineCaption[]; songDigest?: string }) {
+export function segmentLyricActions(input: { text?: string; captions?: readonly TimelineCaption[]; songDigest?: string; useExistingTiming?: boolean }) {
   const text = input.text?.trim() ?? "";
   if (text.length > MAX_LYRIC_CHARS || (input.captions && input.captions.length > MAX_LYRIC_TARGETS)) {
     throw new Error("歌词超出本地分析预算，请分段处理。");
@@ -84,9 +84,9 @@ export function segmentLyricActions(input: { text?: string; captions?: readonly 
     const concepts: { action: string | null; phrase: string }[] = extractConcepts(row.text);
     if (!concepts.length) concepts.push({ action: null, phrase: row.text });
     for (const [i, concept] of concepts.entries()) {
-      const actionConcept = concept.action;
+      const actionConcept = concept.action ?? (input.useExistingTiming ? row.text : null);
       const cue = row.cue;
-      const timed = cue && hasReviewedLyricTiming(cue, input.songDigest)
+      const timed = cue && (hasReviewedLyricTiming(cue, input.songDigest) || (input.useExistingTiming && usableSubtitleTiming(cue, input.songDigest)))
         && Number.isSafeInteger(cue.startMs) && Number.isSafeInteger(cue.endMs) && cue.startMs >= 0 && cue.endMs > cue.startMs;
       targets.push({ id: row.id + "-" + i, lyricSegmentId: row.id, lyricText: cue ? row.text : concept.phrase || row.text, actionConcept,
         ...(timed ? { cue, songStartMs: cue.startMs, songEndMs: cue.endMs } : {}) });

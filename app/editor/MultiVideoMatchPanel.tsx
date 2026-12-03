@@ -82,7 +82,7 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
     try {
       const cues = mode === "srt" || mode === "actions" ? [...captions].sort((a, b) => a.startMs - b.startMs) : undefined;
       const plainLyrics = mode === "lyrics" ? lyrics : undefined;
-      const captionTargets = cues?.length ? segmentLyricActions({ captions: cues, songDigest }) : undefined;
+      const captionTargets = cues?.length ? segmentLyricActions({ captions: cues, songDigest, useExistingTiming: mode === "actions" }) : undefined;
       const hasSongRange = !!song && (song.sourceInMs !== 0 || song.sourceOutMs !== song.sourceDurationMs);
       const targets = mode === "actions" || mode === "lyrics" || (mode === "request" && looksLikeLyricActions(requirement))
         || (mode === "srt" && captionTargets && (hasSongRange || captionTargets.some((item) => item.actionConcept && isClinicalLyricAction(item.actionConcept))))
@@ -127,7 +127,7 @@ export function MultiVideoMatchPanel({ videos, captions, timelineClips, ownerUse
             const result = await locateVideoContent({ source: { assetId: video.id, name: video.name, kind: "video", sourceUrl: video.url, assetDurationMs: video.durationMs },
               sourceAssetDigest: digest, requirement: analysisText, matchingSubjects: subjects, ownerUserId, observation, signal, classify, cachedFrames: previous?.value.result, actionSearch: !!targets, classifierSource: "LOCAL_CLIP" });
             signal.throwIfAborted();
-            if (!result.frames.some((frame) => frame.predictions.length) && !observation && (!targets || !result.frames.length)) throw new Error("未取得可用的本地画面。");
+            if (!result.frames.some((frame) => frame.predictions.length) && !observation) throw new Error("视觉分析未取得结果：画面分类服务不可用，未将此视频标记为已分析。");
             const value = { video: { assetId: video.id, name: video.name, sourceUrl: video.url, durationMs: video.durationMs, digest }, result, observation };
             indexed.push(value);
             if (!result.clipError) cache.current.set(video.id, { file: video.file, value, labels });

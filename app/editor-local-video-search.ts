@@ -254,6 +254,16 @@ export function videoSearchLabels(subjects: readonly string[]) {
   return [...new Set([...subjects.map(promptFor), ...distractors, ...contrast.map(([, prompt]) => prompt), "unrelated footage or a different scene"])].sort();
 }
 
+export function normalizeVideoTargets(subjects: readonly string[], limit = 24) {
+  if (!subjects.length) throw new Error("分析目标为空，请检查字幕或画面目标。");
+  const normalized = subjects.map(subject => subject.trim().replace(/\s+/gu, " "));
+  if (normalized.some(subject => !subject)) throw new Error("分析目标包含空文字，请检查字幕。");
+  if (normalized.some(subject => subject.length > LOCAL_VIDEO_SEARCH.maxRequirementChars)) throw new Error("单个分析目标超过 160 字，请拆分该字幕。");
+  const unique = [...new Set(normalized)];
+  if (unique.length > limit) throw new Error("不同分析目标超过 " + limit + " 个，请分批分析。");
+  return unique;
+}
+
 export async function locateVideoContent(input: {
   source: VideoSource; sourceAssetDigest: string; requirement: string; signal: AbortSignal;
   classify: (image: string, labels: string[], signal: AbortSignal) => Promise<readonly Prediction[]>;
@@ -266,12 +276,8 @@ export async function locateVideoContent(input: {
 }): Promise<LocalVideoSearchResult> {
   const start = performance.now();
   const { source, sourceAssetDigest, requirement } = input;
-  const matchingSubjects = input.matchingSubjects ?? searchSubjects(requirement);
   const labelLimit = input.actionSearch ? LOCAL_VIDEO_SEARCH.maxActionLabels : LOCAL_VIDEO_SEARCH.maxTextSegments;
-  if (!matchingSubjects.length || matchingSubjects.length > labelLimit
-    || matchingSubjects.some((subject) => !subject.trim() || subject.length > LOCAL_VIDEO_SEARCH.maxRequirementChars)) {
-    throw new Error("本轮最多分析 " + labelLimit + " 个不同文字目标，每个最多 160 字。");
-  }
+  const matchingSubjects = normalizeVideoTargets(input.matchingSubjects ?? searchSubjects(requirement), labelLimit);
   const labels = videoSearchLabels(matchingSubjects);
   const durationMs = source.assetDurationMs;
   if (!Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > LOCAL_VIDEO_SEARCH.maxDurationMs) {

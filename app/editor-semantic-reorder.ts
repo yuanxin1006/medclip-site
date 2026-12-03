@@ -1,4 +1,4 @@
-import { cloneProject, hasReviewedLyricTiming, reorderTimelineClip, type EditorProject } from "./editor-core.ts";
+import { cloneProject, hasReviewedLyricTiming, usableSubtitleTiming, reorderTimelineClip, type EditorProject } from "./editor-core.ts";
 import { parseAIEditingPlan, validateExecutableActions, type EditorAIPlanAction } from "./editor-ai-requirements.ts";
 import { createEditorProjectFingerprint, parsePlanEvidence } from "./editor-plan-evidence.ts";
 import type { EditorProposalBundle } from "./editor-proposal-orchestrator.ts";
@@ -43,7 +43,7 @@ export function assertSongReorderTiming(project: EditorProject, song: Pick<SongB
     const cue = project.captions.find((item) => item.id === cueId);
     const match = project.tracks.filter((track) => track.type === "video").flatMap((track) => track.clips)
       .filter((clip) => clip.assetId === assetId && (!clipId || clip.id === clipId));
-    if (!cue || !hasReviewedLyricTiming(cue, song.digest) || cue.startMs < previousEnd
+    if (!cue || !(song.partial ? usableSubtitleTiming(cue, song.digest) : hasReviewedLyricTiming(cue, song.digest)) || cue.startMs < previousEnd
       || cue.endMs <= cue.startMs || cue.endMs > durationMs) {
       throw new Error("歌曲计划需要独立 SRT 或已核对且不重叠的原歌曲歌词时间码。");
     }
@@ -292,7 +292,7 @@ export function planLyricsCoverageTimeline(input: Omit<SemanticTimelineInput, "m
     const semantic = row.semantic;
     if (semantic && request.mode === "timed") {
       const cue = project.captions.find((item) => item.id === semantic.target.lyricSegmentId);
-      if (!cue || !hasReviewedLyricTiming(cue, song.digest) || cue.text.trim() !== semantic.target.lyricText
+      if (!cue || !usableSubtitleTiming(cue, song.digest) || cue.text.trim() !== semantic.target.lyricText
         || cue.startMs !== row.startMs || cue.endMs !== row.endMs) throw new Error("有一个已选镜头与当前确认的歌词区间不一致。");
       timing.push({ clipId, assetId: row.video.assetId, cueId: cue.id });
     }
